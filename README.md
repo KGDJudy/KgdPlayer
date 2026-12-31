@@ -10,6 +10,8 @@
 
 `KaihongOS 6.0+ (x86_64)` · `OpenHarmony Stage` · `ArkTS / ArkUI` · `FFmpeg 9.0.3` · `v1.1 (1001000)` · `com.kgd.kgdplayer`
 
+[简体中文](README.md) | [English](README.en.md) · [项目主页](https://kgdjudy.github.io/KgdPlayer/) · [MIT License](LICENSE)
+
 </div>
 
 > KgdPlayer is a dark, immersive media player for the KaihongOS desktop (OpenHarmony, x86_64). One app aggregates Emby, Jellyfin, Plex, fnOS (飞牛影视), Navidrome and local media, with built-in FFmpeg 9.0.3 software decoding, a desktop floating mini player and system-level desktop lyrics.
@@ -142,9 +144,13 @@ KgdPlayer/
 ├── docs/
 │   ├── DEVELOPMENT.md               # 逐轮开发记录、根因分析与实现细节（原 README）
 │   ├── TESTING.md                   # 测试说明、逐轮构建与校验记录
-│   ├── screenshots/                 # 真机界面截图（README 使用）
+│   ├── THIRD_PARTY_NOTICES.md       # 第三方组件许可（FFmpeg LGPL v2.1、dav1d BSD-2-Clause）
+│   ├── index.html                   # GitHub Pages 项目主页源文件
+│   ├── screenshots/                 # 真机界面截图（README 与主页使用）
 │   └── assets/icon.png              # 应用图标
-└── README.md
+├── LICENSE                          # MIT 开源许可
+├── README.md                        # 中文说明（本文件）
+└── README.en.md                     # 英文说明
 ```
 
 ## 已知限制与说明
@@ -158,4 +164,6 @@ KgdPlayer/
 ## 致谢与许可
 
 - 内置 [FFmpeg](https://ffmpeg.org/) 9.0.3（LGPL v2.1）与 [dav1d](https://code.videolan.org/videolan/dav1d) 1.6.0（BSD-2-Clause）静态库。
-- 本项目为个人自用软件，仓库未声明开源许可（默认保留所有权利）；如需引用或分发请先联系作者。
+- KgdPlayer 自有源码（ArkTS / ArkUI 界面、C++ 原生播放器、构建与测试脚本、文档、图标与截图）以 [MIT License](LICENSE) 开源，可自由使用、修改与分发（保留版权与许可声明即可）。
+- 第三方组件（FFmpeg、dav1d、nv-codec-headers）遵循各自许可，详见 [`docs/THIRD_PARTY_NOTICES.md`](docs/THIRD_PARTY_NOTICES.md)；静态链接 FFmpeg 的二进制再分发请自行确认 LGPL v2.1 合规（仓库已提供重链所需的静态库与构建脚本）。
+- 项目主页（GitHub Pages）：<https://kgdjudy.github.io/KgdPlayer/>；英文说明见 [`README.en.md`](README.en.md)。
