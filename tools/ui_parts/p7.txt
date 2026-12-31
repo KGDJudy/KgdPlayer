@@ -1,0 +1,2157 @@
+
+  // ------------------------------------------------------------------ 设置
+
+  private loadSettingsDrafts(): void {
+    this.setHdr = this.settings.preferHdr;
+    this.setAutoFallback = this.settings.autoTranscodeFallback;
+    this.setBuffer = this.settings.bufferSeconds;
+    this.setDebug = this.settings.showDebugInfo;
+    this.setDesktopLyrics = this.settings.desktopLyrics;
+    this.setFloatOpacity = clampFloatOpacity(this.settings.floatOpacity, DEFAULT_FLOAT_OPACITY);
+    this.setVideoQuality = normalizeVideoQuality(this.settings.videoQuality);
+    this.setVideoAspect = normalizeVideoAspect(this.settings.videoAspect);
+    this.setDecodeMode = normalizeDecodeMode(this.settings.decodeMode);
+    this.setCacheMode = normalizeVideoCacheMode(this.settings.videoCacheMode);
+    this.setCacheLimit = normalizeVideoCacheLimitMB(this.settings.videoCacheLimitMB);
+    this.setMusicCacheEnabled = normalizeMusicCacheEnabled(this.settings.musicCacheEnabled);
+    this.setMusicCacheLimit = normalizeMusicCacheLimitMB(this.settings.musicCacheLimitMB);
+    this.musicCacheUsed = musicCacheUsedBytes(this.cacheDir);
+    this.videoCacheUsed = videoCacheUsedBytes(this.cacheDir);
+    this.draftCover = this.settings.coverTemplate;
+    this.draftLyrics = this.settings.lyricsTemplate;
+    this.draftHeader = this.settings.customApiHeader;
+    this.draftKey = this.settings.customApiKey;
+    this.setEqEnabled = this.settings.eqEnabled === true;
+    this.setEqPreset = normalizeEqPreset(this.settings.eqPreset);
+    this.setEqCustom = normalizeEqGains(this.settings.eqCustom, EQ_DEFAULT_CUSTOM);
+  }
+
+  // ---- Music EQ helpers (5-band peaking EQ applied by the in-app FFmpeg audio pipeline) ----
+
+  private selectEqPreset(id: string): void {
+    const norm: string = normalizeEqPreset(id);
+    this.setEqPreset = norm;
+    if (norm !== 'custom') {
+      // Keep the custom curve as an editable copy of the chosen preset.
+      this.setEqCustom = eqPresetGains(norm, this.setEqCustom);
+    }
+    this.setEqEnabled = true;
+    this.pushSettings();
+    this.toast('音乐 EQ：' + eqPresetSummary(this.setEqEnabled, this.setEqPreset, this.setEqCustom));
+  }
+
+  private updateEqBand(index: number, value: number, commit: boolean): void {
+    const next: number[] = normalizeEqGains(this.setEqCustom, EQ_DEFAULT_CUSTOM);
+    if (index >= 0 && index < EqBands.COUNT) {
+      next[index] = clampEqDb(Math.round(value));
+    }
+    this.setEqCustom = next;
+    this.setEqPreset = 'custom';
+    this.setEqEnabled = true;
+    if (commit) {
+      this.pushSettings();
+    }
+  }
+
+  private resetEqCustom(): void {
+    this.setEqCustom = normalizeEqGains(EQ_DEFAULT_CUSTOM, EQ_DEFAULT_CUSTOM);
+    this.setEqPreset = 'custom';
+    this.setEqEnabled = true;
+    this.pushSettings();
+    this.toast('自定义 EQ 已重置为平直曲线');
+  }
+
+  private eqPresetSelected(id: string): boolean {
+    return normalizeEqPreset(this.setEqPreset) === id;
+  }
+
+  // ---- music cache ("音乐缓存") settings helpers ----
+
+  private toggleMusicCacheEnabled(on: boolean): void {
+    this.setMusicCacheEnabled = on;
+    this.pushSettings();
+    this.musicCacheUsed = musicCacheUsedBytes(this.cacheDir);
+    this.toast(on ? '音乐缓存已开启' : '音乐缓存已关闭');
+  }
+
+  private stepMusicCacheLimit(delta: number): void {
+    const next: number = stepMusicCacheLimitMB(this.setMusicCacheLimit, delta);
+    if (next === this.setMusicCacheLimit) { return; }
+    this.setMusicCacheLimit = next;
+    this.pushSettings();
+    this.toast('音乐缓存容量：' + musicCacheLimitLabel(next));
+  }
+
+  private clearMusicCacheNow(): void {
+    const removed: number = clearMusicCache(this.cacheDir);
+    this.musicCacheUsed = musicCacheUsedBytes(this.cacheDir);
+    this.toast(removed > 0 ? '已清空音乐缓存（' + removed + ' 个缓存文件）' : '音乐缓存已是空的');
+    AppLog.info('MusicCache', '手动清空音乐缓存：删除 ' + removed + ' 个缓存文件');
+  }
+
+  // ---- video disk cache ("缓冲/预加载" → 清空缓存) helpers ----
+
+  private refreshVideoCacheUsed(): void {
+    this.videoCacheUsed = videoCacheUsedBytes(this.cacheDir);
+  }
+
+  private clearVideoCacheNow(): void {
+    const before: number = videoCacheUsedBytes(this.cacheDir);
+    const removed: number = clearVideoCache(this.cacheDir);
+    this.refreshVideoCacheUsed();
+    if (removed > 0) {
+      this.toast('已清空视频缓存（释放 ' + videoCacheUsageLabel(before) + '，删除 ' + removed + ' 个缓存文件）');
+    } else {
+      this.toast('视频缓存已是空的' + (this.playState === 'playing' ? '；正在播放的缓冲占用会在停止播放后自动释放' : ''));
+    }
+    AppLog.info('VideoCache', '手动清空视频缓存：删除 ' + removed + ' 个文件，释放 ' + before + ' 字节');
+  }
+
+  private pushSettings(): void {
+    const header: string = this.draftHeader.trim().length > 0 ? this.draftHeader.trim() : 'X-API-Key';
+    const s: AppSettings = {
+      preferHdr: this.setHdr,
+      hdrDefaultOff: true,
+      autoTranscodeFallback: this.setAutoFallback,
+      bufferSeconds: this.setBuffer,
+      coverTemplate: this.draftCover.trim(),
+      lyricsTemplate: this.draftLyrics.trim(),
+      customApiHeader: header,
+      customApiKey: this.draftKey.trim(),
+      showDebugInfo: this.setDebug,
+      desktopLyrics: this.setDesktopLyrics,
+      playMode: this.playMode,
+      floatOpacity: clampFloatOpacity(this.setFloatOpacity, DEFAULT_FLOAT_OPACITY),
+      videoQuality: normalizeVideoQuality(this.setVideoQuality),
+      qualityAutoResetV28: true,
+      videoAspect: normalizeVideoAspect(this.setVideoAspect),
+      decodeMode: normalizeDecodeMode(this.setDecodeMode),
+      videoCacheMode: normalizeVideoCacheMode(this.setCacheMode),
+      videoCacheLimitMB: normalizeVideoCacheLimitMB(this.setCacheLimit),
+      videoCacheDefaultDisk: true,
+      musicCacheEnabled: normalizeMusicCacheEnabled(this.setMusicCacheEnabled),
+      musicCacheLimitMB: normalizeMusicCacheLimitMB(this.setMusicCacheLimit),
+      eqEnabled: this.setEqEnabled === true,
+      eqPreset: normalizeEqPreset(this.setEqPreset),
+      eqCustom: normalizeEqGains(this.setEqCustom, EQ_DEFAULT_CUSTOM)
+    };
+    this.settings = s;
+    setActiveVideoQuality(s.videoQuality);
+    this.draftHeader = header;
+    this.draftKey = s.customApiKey;
+    this.store.saveSettings(s);
+    this.applyCustomHeaders();
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) {
+      e.configure(s.preferHdr, s.bufferSeconds);
+      e.configureEq(s.eqEnabled, s.eqPreset, s.eqCustom);
+      e.configureAspect(s.videoAspect);
+      e.configureDecodeMode(s.decodeMode);
+      e.configureCache(s.videoCacheMode, s.videoCacheLimitMB, this.cacheDir);
+    }
+    // Settings such as desktop lyrics change floating window visibility immediately.
+    this.floating.resetLyricFailure();
+    this.syncFloats();
+  }
+
+  private saveSettingsWithToast(): void {
+    this.pushSettings();
+    this.toast('设置已保存');
+  }
+
+  private customApiStatus(): string {
+    const cover: string = this.settings.coverTemplate.length > 0 ? '封面模板已启用' : '封面模板未启用';
+    const lyr: string = this.settings.lyricsTemplate.length > 0 ? '歌词模板已启用' : '歌词模板未启用';
+    return cover + ' · ' + lyr + (this.settings.customApiKey.length > 0 ? ' · 请求头已配置' : '');
+  }
+
+  private templateHint(): string {
+    return '占位符：{title} 标题、{artist} 歌手/作者、{album} 专辑、{id} 条目 ID，发送前会自动 URL 编码。';
+  }
+
+  private async exportDiagnosticLogs(): Promise<void> {
+    if (this.logExporting) { return; }
+    this.logExporting = true;
+    this.logExportStatus = '正在打开保存位置选择…';
+    AppLog.info('Export', '开始导出脱敏日志（当前 ' + AppLog.count() + ' 条）');
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const result: LogExportResult = await exportLogsToUserFile(ctx);
+      this.logExportStatus = result.message;
+      if (result.ok) {
+        AppLog.info('Export', '脱敏日志导出成功：' + result.fileName + '（' + AppLog.count() + ' 条）');
+      }
+      this.toast(result.message);
+    } catch (e) {
+      const msg: string = this.errText(e as Object);
+      this.logExportStatus = '导出失败：' + msg;
+      AppLog.error('Export', '导出脱敏日志异常：' + msg);
+      this.toast(this.logExportStatus);
+    } finally {
+      this.logExporting = false;
+    }
+  }
+
+  @Builder
+  buildSettings() {
+    Scroll() {
+      Column() {
+        Row() {
+          Column() {
+            Text('设置')
+              .fontSize(25)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TEXT)
+            Text('播放行为、自定义封面与歌词 API、关于 KgdPlayer')
+              .fontSize(12)
+              .fontColor(DIM)
+              .margin({ top: 5 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Text('保存自定义 API 设置')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+            .borderRadius(11)
+            .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+            .onClick(() => {
+              this.saveSettingsWithToast();
+            })
+        }
+        .width('100%')
+        .margin({ bottom: 22 })
+
+        Text('播放设置')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(MUTED)
+          .margin({ bottom: 10 })
+        Column() {
+          Row() {
+            Column() {
+              Text('优先请求 HDR 输出')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('默认关闭；开启后在播放请求中附带 HDR 偏好（PlaybackStrategy.preferredHdr），实际输出仍由系统与显示设备决定。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.setHdr })
+              .selectedColor(ACCENT)
+              .onChange((isOn: boolean) => {
+                this.setHdr = isOn;
+                this.pushSettings();
+              })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Row() {
+            Column() {
+              Text('直连失败时自动切换服务端转码 / 硬解')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('播放回退链：应用内解码（按本机能力自动选硬解：NVDEC / 系统 AVCodec，不支持 / 失败时自动回退 FFmpeg 软解）→ 系统 AVPlayer 直连 / 本地硬解 → 服务端转码 / 硬解（由服务器转为 H.264 / AAC 的 HLS 流，可使用服务端硬件转码）。开启后，当应用内解码与系统解码器都无法播放直连流（如部分 HEVC、杜比视界、DTS 内容）时会自动切换到服务端转码。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.setAutoFallback })
+              .selectedColor(ACCENT)
+              .margin({ left: 16 })
+              .onChange((isOn: boolean) => {
+                this.setAutoFallback = isOn;
+                this.pushSettings();
+              })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('解码器选择')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(decodeModeLabel(this.setDecodeMode))
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('决定应用内解码与系统 AVPlayer 的优先级。默认「自动」：服务端转码 HLS 优先系统 AVPlayer（与浏览器一致），直连/本地优先应用内 AVCodec（同步 + 异步回调）与 FFmpeg 软解；如需强制先系统解码可选「系统解码器优先」，跳过硬解探测可选「应用内软解优先」。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Row() {
+              ForEach(DECODE_MODE_IDS, (id: string) => {
+                Text(decodeModeLabel(id))
+                  .fontSize(12)
+                  .fontWeight(this.setDecodeMode === id ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.setDecodeMode === id ? '#FFFFFF' : '#C7D2F0')
+                  .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(this.setDecodeMode === id ? '#3A4FA8' : '#1A2440')
+                  .border({ width: 1, color: this.setDecodeMode === id ? '#6C8CFF' : LINE })
+                  .margin({ right: 8 })
+                  .onClick(() => {
+                    this.setDecodeMode = normalizeDecodeMode(id);
+                    this.pushSettings();
+                    this.toast('解码器选择：' + decodeModeLabel(id) + ' · ' + decodeModeDetail(id));
+                  })
+              }, (id: string) => id)
+            }
+            .width('100%')
+            .margin({ top: 10 })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('网络缓冲时长')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(this.setBuffer + ' 秒')
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('网络流首选缓冲时长（5–120 秒）。网络较慢或高码率影片卡顿时可适当调大。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Slider({ value: this.setBuffer, min: 5, max: 120, step: 5 })
+              .width('100%')
+              .trackColor('#27324F')
+              .selectedColor(ACCENT)
+              .blockColor('#FFFFFF')
+              .trackThickness(5)
+              .margin({ top: 10 })
+              .onChange((value: number, mode: SliderChangeMode) => {
+                this.setBuffer = Math.round(value);
+                if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                  this.pushSettings();
+                }
+              })
+            Row() {
+              Text('5 秒').fontSize(10).fontColor(DIM)
+              Blank()
+              Text('120 秒').fontSize(10).fontColor(DIM)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 8 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('缓冲/预加载')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(videoCacheModeLabel(this.setCacheMode))
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('视频本地缓存方式（默认磁盘）。关闭：不使用缓存；内存：预读数据缓存在内存中（约 64 MB）；磁盘：预读数据缓存到应用缓存目录的临时文件（退出播放自动删除，也可点下方「清空视频缓存」立即释放空间），容量默认 1.0 GB，受下方磁盘缓存限制约束。仅对应用内解码的 HTTP 直连视频（MP4 / MKV 等）生效；HLS / 服务端转码流按分片传输，不占用本地缓存。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Row() {
+              ForEach(VIDEO_CACHE_MODE_IDS, (id: string) => {
+                Text(videoCacheModeLabel(id))
+                  .fontSize(12)
+                  .fontWeight(this.setCacheMode === id ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.setCacheMode === id ? '#FFFFFF' : '#C7D2F0')
+                  .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(this.setCacheMode === id ? '#3A4FA8' : '#1A2440')
+                  .border({ width: 1, color: this.setCacheMode === id ? '#6C8CFF' : LINE })
+                  .margin({ right: 8 })
+                  .onClick(() => {
+                    this.setCacheMode = normalizeVideoCacheMode(id);
+                    this.pushSettings();
+                    this.toast('缓冲/预加载：' + videoCacheModeLabel(id) + ' · ' + videoCacheModeDetail(id));
+                  })
+              }, (id: string) => id)
+            }
+            .width('100%')
+            .margin({ top: 10 })
+            if (this.setCacheMode === VideoCacheModes.DISK) {
+              Row() {
+                Text('磁盘缓存限制')
+                  .fontSize(14)
+                  .fontColor(TEXT)
+                Blank()
+                Text('−')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.setCacheLimit > 512 ? TEXT : DIM)
+                  .width(34)
+                  .height(30)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(8)
+                  .backgroundColor(CARD_2)
+                  .border({ width: 1, color: LINE })
+                  .onClick(() => {
+                    const next: number = stepVideoCacheLimitMB(this.setCacheLimit, -1);
+                    if (next !== this.setCacheLimit) {
+                      this.setCacheLimit = next;
+                      this.pushSettings();
+                      this.toast('磁盘缓存限制：' + videoCacheLimitLabel(next));
+                    }
+                  })
+                Text(videoCacheLimitLabel(this.setCacheLimit))
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(CYAN)
+                  .margin({ left: 10, right: 10 })
+                Text('+')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.setCacheLimit < 2048 ? TEXT : DIM)
+                  .width(34)
+                  .height(30)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(8)
+                  .backgroundColor(CARD_2)
+                  .border({ width: 1, color: LINE })
+                  .onClick(() => {
+                    const next: number = stepVideoCacheLimitMB(this.setCacheLimit, 1);
+                    if (next !== this.setCacheLimit) {
+                      this.setCacheLimit = next;
+                      this.pushSettings();
+                      this.toast('磁盘缓存限制：' + videoCacheLimitLabel(next));
+                    }
+                  })
+              }
+              .width('100%')
+              .margin({ top: 12 })
+              Text('磁盘缓存上限范围 512 MB – 2 GB（默认 1.0 GB）。仅限制单次播放使用的磁盘缓存临时文件大小，退出播放后自动删除。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+                .width('100%')
+            }
+            Row() {
+              Text('已缓存 ' + videoCacheUsageLabel(this.videoCacheUsed) + (this.setCacheMode === VideoCacheModes.DISK ? ' / 上限 ' + videoCacheLimitLabel(this.setCacheLimit) : ''))
+                .fontSize(12)
+                .fontColor(MUTED)
+              Blank()
+              Text('清空视频缓存')
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFD9D9')
+                .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                .borderRadius(9)
+                .backgroundColor('#33FF7A7A')
+                .onClick(() => {
+                  this.clearVideoCacheNow();
+                })
+            }
+            .width('100%')
+            .margin({ top: 12 })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('音乐缓存')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text((this.setMusicCacheEnabled ? '已开启 · ' : '已关闭 · ') + musicCacheLimitLabel(this.setMusicCacheLimit))
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('在线音乐播放时自动把已播放的内容写入本地缓存文件；下次播放同一曲目优先读取缓存，网络不好或断网时也能直接播放已缓存的内容（已缓存部分可离线起播，未缓存部分待网络恢复后续传）。默认开启，容量默认 1.0 GB，可在 512 MB – 2 GB 间调节；容量用满时自动清除最早缓存的曲目，为最新曲目腾出空间。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Row() {
+              Text('启用音乐本地缓存')
+                .fontSize(14)
+                .fontColor(TEXT)
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.setMusicCacheEnabled })
+                .selectedColor(ACCENT)
+                .onChange((isOn: boolean) => {
+                  if (isOn !== this.setMusicCacheEnabled) {
+                    this.toggleMusicCacheEnabled(isOn);
+                  }
+                })
+            }
+            .width('100%')
+            .margin({ top: 12 })
+            Row() {
+              Text('缓存容量上限')
+                .fontSize(14)
+                .fontColor(TEXT)
+              Blank()
+              Text('−')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.setMusicCacheLimit > MIN_MUSIC_CACHE_LIMIT_MB ? TEXT : DIM)
+                .width(34)
+                .height(30)
+                .textAlign(TextAlign.Center)
+                .borderRadius(8)
+                .backgroundColor(CARD_2)
+                .border({ width: 1, color: LINE })
+                .onClick(() => {
+                  this.stepMusicCacheLimit(-1);
+                })
+              Text(musicCacheLimitLabel(this.setMusicCacheLimit))
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+                .margin({ left: 10, right: 10 })
+              Text('+')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.setMusicCacheLimit < MAX_MUSIC_CACHE_LIMIT_MB ? TEXT : DIM)
+                .width(34)
+                .height(30)
+                .textAlign(TextAlign.Center)
+                .borderRadius(8)
+                .backgroundColor(CARD_2)
+                .border({ width: 1, color: LINE })
+                .onClick(() => {
+                  this.stepMusicCacheLimit(1);
+                })
+            }
+            .width('100%')
+            .margin({ top: 12 })
+            Row() {
+              Text('已缓存 ' + musicCacheUsageLabel(this.musicCacheUsed) + ' / 上限 ' + musicCacheLimitLabel(this.setMusicCacheLimit))
+                .fontSize(12)
+                .fontColor(MUTED)
+              Blank()
+              Text('清空音乐缓存')
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFD9D9')
+                .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                .borderRadius(9)
+                .backgroundColor('#33FF7A7A')
+                .onClick(() => {
+                  this.clearMusicCacheNow();
+                })
+            }
+            .width('100%')
+            .margin({ top: 12 })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('视频画面比例')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(videoAspectLabel(this.setVideoAspect) + ' · ' + this.setVideoAspect)
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('默认「原始等比例」：完整显示视频原始画面，不足部分以黑边补齐。也可选择铺满（等比放大铺满并裁切超界）、平铺（按原始像素 1:1 居中显示，不缩放）或拉伸（非等比拉满整个画面）。播放器内可随时切换。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Row() {
+              ForEach(VIDEO_ASPECT_IDS, (id: string) => {
+                Text(videoAspectLabel(id))
+                  .fontSize(12)
+                  .fontWeight(this.setVideoAspect === id ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.setVideoAspect === id ? '#FFFFFF' : '#C7D2F0')
+                  .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(this.setVideoAspect === id ? '#3A4FA8' : '#1A2440')
+                  .border({ width: 1, color: this.setVideoAspect === id ? '#6C8CFF' : LINE })
+                  .margin({ right: 8 })
+                  .onClick(() => {
+                    const next: string = normalizeVideoAspect(id);
+                    this.setVideoAspect = next;
+                    this.pushSettings();
+                    this.toast('画面比例已设为 ' + videoAspectLabel(next));
+                  })
+              }, (id: string) => id)
+            }
+            .width('100%')
+            .margin({ top: 10 })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Row() {
+            Column() {
+              Text('播放器显示解码信息入口')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('在播放器中显示「解码信息」按钮，可查看播放地址、转码状态、视频分辨率与轨道编码。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.setDebug })
+              .selectedColor(ACCENT)
+              .margin({ left: 16 })
+              .onChange((isOn: boolean) => {
+                this.setDebug = isOn;
+                this.pushSettings();
+              })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Row() {
+            Column() {
+              Text('音乐桌面歌词（系统级悬浮窗）')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('播放音乐时在系统桌面置顶显示独立歌词悬浮窗（WindowType.TYPE_FLOAT），按住卡片即可拖动并锁定位置，不随播放器窗口最小化而消失。需要系统悬浮窗权限（ohos.permission.SYSTEM_FLOAT_WINDOW）；若系统拒绝或设备不支持，会自动降级为应用内歌词浮层并提示原因。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.setDesktopLyrics })
+              .selectedColor(ACCENT)
+              .margin({ left: 16 })
+              .onChange((isOn: boolean) => {
+                this.setDesktopLyrics = isOn;
+                this.pushSettings();
+                this.ensureFloatingPositions();
+              })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('悬浮窗透明度')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(Math.round(this.setFloatOpacity * 100) + '%')
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+            }
+            .width('100%')
+            Text('调节播放器最小化后的悬浮小条与音乐桌面歌词悬浮窗的不透明度，默认 50%（可调范围 20%–100%，100% 为完全不透明）。按住悬浮小条或歌词卡片任意位置即可拖动，松手后自动保存位置。')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+              .lineHeight(18)
+              .width('100%')
+            Slider({ value: Math.round(this.setFloatOpacity * 100), min: Math.round(FLOAT_OPACITY_MIN * 100), max: Math.round(FLOAT_OPACITY_MAX * 100), step: 5 })
+              .width('100%')
+              .trackColor('#27324F')
+              .selectedColor(ACCENT)
+              .blockColor('#FFFFFF')
+              .trackThickness(5)
+              .margin({ top: 10 })
+              .onChange((value: number, mode: SliderChangeMode) => {
+                this.setFloatOpacity = clampFloatOpacity(Math.round(value) / 100, DEFAULT_FLOAT_OPACITY);
+                if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                  this.pushSettings();
+                }
+              })
+            Row() {
+              Text(Math.round(FLOAT_OPACITY_MIN * 100) + '%').fontSize(10).fontColor(DIM)
+              Blank()
+              Text('默认 50%').fontSize(10).fontColor(DIM)
+              Blank()
+              Text(Math.round(FLOAT_OPACITY_MAX * 100) + '%').fontSize(10).fontColor(DIM)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 8 })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20 })
+        .borderRadius(20)
+        .backgroundColor(CARD)
+        .border({ width: 1, color: LINE })
+        .margin({ bottom: 24 })
+
+        Text('音乐 EQ')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(MUTED)
+          .margin({ bottom: 10 })
+        Column() {
+          Row() {
+            Column() {
+              Text('启用音乐 EQ（5 段均衡器）')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('内置 5 段峰值均衡器（60 / 230 / 910 / 3600 / 14000 Hz，±12 dB），由应用内 FFmpeg 软解音频管线实时处理，作用于应用内软解输出的音乐与视频声音；回退到系统 AVPlayer 播放时暂不生效。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Toggle({ type: ToggleType.Switch, isOn: this.setEqEnabled })
+              .selectedColor(ACCENT)
+              .margin({ left: 16 })
+              .onChange((isOn: boolean) => {
+                this.setEqEnabled = isOn;
+                this.pushSettings();
+              })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('音效预设')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text(eqPresetSummary(this.setEqEnabled, this.setEqPreset, this.setEqCustom))
+                .fontSize(11)
+                .fontColor(CYAN)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ left: 12 })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(EQ_PRESETS, (preset: EqPreset) => {
+                Text(preset.label)
+                  .fontSize(12)
+                  .fontWeight(this.eqPresetSelected(preset.id) ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.eqPresetSelected(preset.id) ? '#FFFFFF' : '#C7D2F0')
+                  .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(this.eqPresetSelected(preset.id) ? '#3A4FA8' : '#1A2440')
+                  .border({ width: 1, color: this.eqPresetSelected(preset.id) ? '#6C8CFF' : LINE })
+                  .margin({ right: 8, bottom: 8 })
+                  .onClick(() => {
+                    this.selectEqPreset(preset.id);
+                  })
+              }, (preset: EqPreset) => preset.id)
+            }
+            .width('100%')
+            .margin({ top: 10 })
+            Text(eqPresetInfo(this.setEqPreset).detail + '；点击预设会同时开启 EQ，并同步到下方自定义滑块。')
+              .fontSize(11)
+              .fontColor(DIM)
+              .lineHeight(16)
+              .width('100%')
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 12 })
+
+          Divider().color(LINE)
+
+          Column() {
+            Row() {
+              Text('自定义音效（5 段调节）')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Blank()
+              Text('恢复平直')
+                .fontSize(12)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(CYAN)
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .borderRadius(8)
+                .backgroundColor('#1A2440')
+                .onClick(() => {
+                  this.resetEqCustom();
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            ForEach(EqBands.LABELS, (label: string, idx: number) => {
+              Row() {
+                Text(label)
+                  .fontSize(12)
+                  .fontColor(MUTED)
+                  .width(58)
+                Slider({ value: this.setEqCustom[idx], min: EQ_MIN_DB, max: EQ_MAX_DB, step: 1 })
+                  .layoutWeight(1)
+                  .trackColor('#27324F')
+                  .selectedColor(ACCENT)
+                  .blockColor('#FFFFFF')
+                  .trackThickness(4)
+                  .onChange((value: number, mode: SliderChangeMode) => {
+                    const commit: boolean = mode === SliderChangeMode.End || mode === SliderChangeMode.Click;
+                    this.updateEqBand(idx, value, commit);
+                  })
+                Text(eqGainText(this.setEqCustom[idx]))
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(CYAN)
+                  .width(54)
+                  .textAlign(TextAlign.End)
+              }
+              .width('100%')
+              .margin({ top: 4 })
+              .alignItems(VerticalAlign.Center)
+            }, (label: string) => label)
+            Text('当前：' + eqPresetLabel(this.setEqPreset) + ' · 拖动任意频段滑块会自动切换到「自定义」预设并实时作用于正在播放的应用内软解音频。')
+              .fontSize(11)
+              .fontColor(DIM)
+              .lineHeight(16)
+              .width('100%')
+              .margin({ top: 8 })
+          }
+          .width('100%')
+          .padding({ top: 14, bottom: 12 })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20 })
+        .borderRadius(20)
+        .backgroundColor(CARD)
+        .border({ width: 1, color: LINE })
+        .margin({ bottom: 24 })
+
+        Text('自定义封面与歌词 API')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(MUTED)
+          .margin({ bottom: 10 })
+        Column() {
+          Text('自定义封面 URL 模板')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TEXT)
+            .width('100%')
+          Text('配置后优先从此地址加载封面（留空则使用媒体源自带封面）。')
+            .fontSize(11)
+            .fontColor(DIM)
+            .margin({ top: 3, bottom: 8 })
+            .width('100%')
+          TextInput({ placeholder: 'https://example.com/cover?title={title}&artist={artist}', text: this.draftCover })
+            .width('100%')
+            .height(44)
+            .fontSize(13)
+            .fontColor(TEXT)
+            .placeholderColor(DIM)
+            .backgroundColor('#0B1222')
+            .borderRadius(12)
+            .border({ width: 1, color: LINE })
+            .padding({ left: 14, right: 14 })
+            .onChange((value: string) => {
+              this.draftCover = value;
+            })
+            .onSubmit((key: EnterKeyType) => {
+              this.pushSettings();
+            })
+
+          Text('自定义歌词 URL 模板')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TEXT)
+            .margin({ top: 16 })
+            .width('100%')
+          Text('响应可为 LRC 文本，或包含 lrc / lyrics / lyric / data / content 字段的 JSON。')
+            .fontSize(11)
+            .fontColor(DIM)
+            .margin({ top: 3, bottom: 8 })
+            .width('100%')
+          TextInput({ placeholder: 'https://example.com/lyric?id={id}&title={title}', text: this.draftLyrics })
+            .width('100%')
+            .height(44)
+            .fontSize(13)
+            .fontColor(TEXT)
+            .placeholderColor(DIM)
+            .backgroundColor('#0B1222')
+            .borderRadius(12)
+            .border({ width: 1, color: LINE })
+            .padding({ left: 14, right: 14 })
+            .onChange((value: string) => {
+              this.draftLyrics = value;
+            })
+            .onSubmit((key: EnterKeyType) => {
+              this.pushSettings();
+            })
+
+          Text(this.templateHint())
+            .fontSize(11)
+            .fontColor(DIM)
+            .lineHeight(18)
+            .margin({ top: 8 })
+            .width('100%')
+
+          Row() {
+            Column() {
+              Text('自定义请求头名称')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+                .width('100%')
+              TextInput({ placeholder: 'X-API-Key', text: this.draftHeader })
+                .width('100%')
+                .height(44)
+                .fontSize(13)
+                .fontColor(TEXT)
+                .placeholderColor(DIM)
+                .backgroundColor('#0B1222')
+                .borderRadius(12)
+                .border({ width: 1, color: LINE })
+                .padding({ left: 14, right: 14 })
+                .margin({ top: 8 })
+                .onChange((value: string) => {
+                  this.draftHeader = value;
+                })
+                .onSubmit((key: EnterKeyType) => {
+                  this.pushSettings();
+                })
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Column() {
+              Text('自定义请求头值（API Key）')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+                .width('100%')
+              TextInput({ placeholder: '可选，填写后随自定义请求发送', text: this.draftKey })
+                .width('100%')
+                .height(44)
+                .fontSize(13)
+                .fontColor(TEXT)
+                .placeholderColor(DIM)
+                .backgroundColor('#0B1222')
+                .borderRadius(12)
+                .border({ width: 1, color: LINE })
+                .padding({ left: 14, right: 14 })
+                .margin({ top: 8 })
+                .onChange((value: string) => {
+                  this.draftKey = value;
+                })
+                .onSubmit((key: EnterKeyType) => {
+                  this.pushSettings();
+                })
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            .margin({ left: 14 })
+          }
+          .width('100%')
+          .margin({ top: 16 })
+          .alignItems(VerticalAlign.Bottom)
+
+          Row() {
+            Text(this.customApiStatus())
+              .fontSize(12)
+              .fontColor(this.settings.coverTemplate.length > 0 || this.settings.lyricsTemplate.length > 0 ? OK : MUTED)
+              .layoutWeight(1)
+            Text('保存设置')
+              .fontSize(13)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+              .borderRadius(10)
+              .backgroundColor('#354A8C')
+              .onClick(() => {
+                this.saveSettingsWithToast();
+              })
+          }
+          .width('100%')
+          .margin({ top: 18 })
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding(20)
+        .borderRadius(20)
+        .backgroundColor(CARD)
+        .border({ width: 1, color: LINE })
+        .alignItems(HorizontalAlign.Start)
+        .margin({ bottom: 24 })
+
+        Text('诊断日志')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(MUTED)
+          .margin({ bottom: 10 })
+        Column() {
+          Row() {
+            Column() {
+              Text('导出脱敏日志')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+              Text('记录连接、网络请求、播放与回退、悬浮窗与导出等事件，便于排查「影视无法播放」等问题。导出前自动脱敏：API Key、Token、密码、Authorization 等认证请求头、服务器地址 / 主机名与查询参数均以 *** 或 <server> 替代。点击后弹出系统保存对话框，可自选保存路径与文件名。')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+                .lineHeight(18)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            Text(this.logExporting ? '导出中…' : '选择位置并导出')
+              .fontSize(13)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+              .borderRadius(10)
+              .backgroundColor(this.logExporting ? '#3A4668' : '#354A8C')
+              .margin({ left: 16 })
+              .onClick(() => {
+                this.exportDiagnosticLogs();
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row() {
+            Text('当前缓冲：' + AppLog.count() + ' 条（内存环形缓冲，上限 600 条）')
+              .fontSize(11)
+              .fontColor(DIM)
+            Blank()
+            if (this.logExportStatus.length > 0) {
+              Text(this.logExportStatus)
+                .fontSize(11)
+                .fontColor(OK)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ left: 12 })
+            }
+          }
+          .width('100%')
+          .margin({ top: 12 })
+          .alignItems(VerticalAlign.Center)
+        }
+        .width('100%')
+        .padding(20)
+        .borderRadius(20)
+        .backgroundColor(CARD)
+        .border({ width: 1, color: LINE })
+        .margin({ bottom: 24 })
+
+        Text('关于 KgdPlayer')
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(MUTED)
+          .margin({ bottom: 10 })
+        Column() {
+          Row() {
+            Image($r('app.media.app_icon'))
+              .width(58)
+              .height(58)
+              .borderRadius(16)
+            Column() {
+              Text('KgdPlayer')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(versionLabel() + ' · 包名 com.kgd.kgdplayer')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 4 })
+              Text('OpenHarmony Stage 模型 · ArkTS / ArkUI · 面向 KaihongOS 桌面 x86_64')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ top: 3 })
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+            .margin({ left: 14 })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Divider().color(LINE).margin({ top: 16, bottom: 14 })
+
+          Text('能力与边界')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+            .width('100%')
+          Text('• 解码：应用内自动选本机硬解（NVDEC / 系统 AVCodec 仅使用通过能力校验的真正硬件解码器），不支持或失败回退 FFmpeg 9.0.3 软解（AV1 用内置 dav1d 1.6.0）；Emby / Jellyfin 视频统一直连原文件（与本机硬解 / FFmpeg 软解配合，不再使用服务端转码）；飞牛影视 / Plex 保留手动「转码播放」时由服务器返回 H.264 / AAC 的 HLS 流（硬解 / 硬编由其硬件加速设置决定）；整体失败再回退系统 AVPlayer。\n• 本地缓存：视频缓冲可选 关闭 / 内存（64 MB）/ 磁盘（默认 1.0 GB，512 MB – 2 GB），仅对应用内解码的 HTTP 直连视频生效，可在设置中一键「清空视频缓存」；音乐缓存默认开启、默认 1.0 GB（512 MB – 2 GB），边播边缓存、已缓存内容可离线起播，满时自动清除最早缓存；在线视频默认直连播放，画质自动。\n• 画面与音效：画面比例 原始等比例 / 铺满 / 平铺 / 拉伸；5 段音乐 EQ 仅作用于应用内解码音频。\n• 播放增强：上一集 / 下一集与剧集播放列表、原片音轨 / 字幕切换（subrip / ASS / mov_text / WebVTT 文本字幕叠加显示）、小窗口化（桌面级独立悬浮小窗：自动最小化主窗口、置于桌面最顶层、可拖动、可调大小、可置顶）、视频投放（SSDP 发现局域网 DLNA 设备并 AVTransport 投送，取决于设备兼容性）；播放控制按钮为图标按钮，鼠标悬停显示中文提示；解码信息仅显示解码引擎 / 码率 / 播放方式。\n• 格式：应用内支持 MP4 / MKV / MOV / AVI / TS / FLV / OGG / MP3 / WAV / FLAC / HLS 等封装，视频 H.264 / HEVC / AV1（dav1d）/ VP8 / VP9 / VC-1 / WMV3 / ProRes / MJPEG 等，音频 AAC / MP3 / FLAC / ALAC / OPUS / Vorbis / AC-3 / E-AC-3 / DTS / TrueHD / PCM 等；HDR、杜比视界 / 全景声与 DTS 直通取决于引擎与设备。\n• 其它：多源同时连接（Emby / Jellyfin / Plex / 飞牛影视 / Navidrome）、桌面歌词与悬浮小条（需悬浮窗权限）、脱敏日志导出；内置 FFmpeg 9.0.3（LGPL v2.1）+ dav1d 1.6.0（BSD）。\n• 当前为本地签名开发包（' + APP_VERSION_NAME + '），尚未在 KaihongOS 真机上完成安装与联调验证。').fontSize(12)
+            .fontColor(MUTED)
+            .lineHeight(21)
+            .margin({ top: 8 })
+            .width('100%')
+
+          Divider().color(LINE).margin({ top: 16, bottom: 14 })
+
+          Text('版本更新日志')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+            .width('100%')
+          ForEach(RELEASE_NOTES, (note: ReleaseNote) => {
+            Column() {
+              Row() {
+                Text('v' + note.version)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(CYAN)
+                Text('（' + note.code + '） · ' + note.date)
+                  .fontSize(11)
+                  .fontColor(DIM)
+                  .margin({ left: 6 })
+              }
+              .width('100%')
+              .margin({ top: 10 })
+
+              ForEach(note.items, (line: string) => {
+                Text('• ' + line)
+                  .fontSize(12)
+                  .fontColor(MUTED)
+                  .lineHeight(20)
+                  .margin({ top: 4 })
+                  .width('100%')
+              }, (line: string) => line)
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+          }, (note: ReleaseNote) => note.version)
+        }
+        .width('100%')
+        .padding(20)
+        .borderRadius(20)
+        .backgroundColor(CARD)
+        .border({ width: 1, color: LINE })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 28, right: 28, top: 14, bottom: 40 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  // ------------------------------------------------------------------ 详情浮层
+
+  private detailTitle(): string {
+    const i: MediaItem | null = this.detailItem;
+    return i === null ? '' : i.title;
+  }
+
+  private detailSubtitle(): string {
+    const i: MediaItem | null = this.detailItem;
+    if (i === null || i.subtitle === undefined) { return ''; }
+    return i.subtitle;
+  }
+
+  private detailOverview(): string {
+    const i: MediaItem | null = this.detailItem;
+    if (i === null) { return ''; }
+    const o: string = i.overview === undefined ? '' : i.overview;
+    return o.length > 0 ? o : '暂无简介。';
+  }
+
+  private detailBackdropUrl(): string {
+    const i: MediaItem | null = this.detailItem;
+    return i === null ? '' : this.backdropFor(i);
+  }
+
+  private detailBackdropSource(): string {
+    const i: MediaItem | null = this.detailItem;
+    return i === null ? '' : this.backdropSourceFor(i);
+  }
+
+  private detailMeta(): string {
+    const i: MediaItem | null = this.detailItem;
+    if (i === null) { return ''; }
+    const bits: string[] = [];
+    const badge: string = kindBadge(i.kind);
+    if (badge.length > 0) { bits.push(badge); }
+    if (i.subtitle !== undefined && i.subtitle.length > 0) { bits.push(i.subtitle); }
+    if (i.year !== undefined && i.year.length > 0) { bits.push(i.year); }
+    if (i.rating !== undefined && i.rating > 0) { bits.push('★ ' + (Math.round(i.rating * 10) / 10)); }
+    if (i.durationMs !== undefined && i.durationMs > 0) {
+      const rt: string = formatRuntime(i.durationMs);
+      if (rt.length > 0) { bits.push(rt); }
+    }
+    return bits.join('  ·  ');
+  }
+
+  private detailActionLabel(): string {
+    const i: MediaItem | null = this.detailItem;
+    if (i === null) { return '播放'; }
+    const p: number = normalizeProgress(i.progress);
+    if (p > 0) { return '▶  继续播放 · ' + Math.round(p * 100) + '%'; }
+    return '▶  立即播放';
+  }
+
+  private detailCanTranscode(): boolean {
+    const i: MediaItem | null = this.detailItem;
+    return i !== null && i.transcodable === true && i.kind !== Kinds.SONG;
+  }
+
+  private detailProgressText(): string {
+    const i: MediaItem | null = this.detailItem;
+    if (i === null) { return ''; }
+    const p: number = normalizeProgress(i.progress);
+    if (p > 0 && i.durationMs !== undefined && i.durationMs > 0) {
+      return '上次观看至 ' + formatTime(Math.floor(i.durationMs * p)) + ' / ' + formatTime(i.durationMs);
+    }
+    return '';
+  }
+
+  @Builder
+  buildDetailOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#D903060E')
+        .onClick(() => {
+          this.closeDetail();
+        })
+
+      Column() {
+        Stack({ alignContent: Alignment.TopEnd }) {
+          RemoteImage({
+            url: this.detailBackdropUrl(),
+            sourceId: this.detailBackdropSource(),
+            radius: 0,
+            wide: true,
+            fallbackText: this.detailTitle()
+          })
+            .width('100%')
+            .height(250)
+          Column() {
+            Text('✕')
+              .fontSize(16)
+              .fontColor('#FFFFFF')
+              .width(36)
+              .height(36)
+              .textAlign(TextAlign.Center)
+              .borderRadius(18)
+              .backgroundColor('#77000000')
+              .onClick(() => {
+                this.closeDetail();
+              })
+          }
+          .padding(14)
+        }
+        .width('100%')
+        .height(250)
+
+        Column() {
+          Text(this.detailTitle())
+            .fontSize(27)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+            .width('100%')
+          if (this.detailMeta().length > 0) {
+            Text(this.detailMeta())
+              .fontSize(13)
+              .fontColor(CYAN)
+              .margin({ top: 8 })
+              .width('100%')
+          }
+          if (this.detailProgressText().length > 0) {
+            Text(this.detailProgressText())
+              .fontSize(12)
+              .fontColor(GOLD)
+              .margin({ top: 6 })
+              .width('100%')
+          }
+          Text(this.detailOverview())
+            .fontSize(14)
+            .fontColor('#C7D2F0')
+            .lineHeight(23)
+            .maxLines(6)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 14 })
+            .width('100%')
+
+          Row() {
+            Text(this.detailActionLabel())
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .padding({ left: 24, right: 24, top: 12, bottom: 12 })
+              .borderRadius(13)
+              .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+              .onClick(() => {
+                this.playFromDetail(false);
+              })
+            if (this.detailCanTranscode()) {
+              Text('⚡ 转码播放')
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TEXT)
+                .padding({ left: 20, right: 20, top: 12, bottom: 12 })
+                .borderRadius(13)
+                .backgroundColor('#263560')
+                .border({ width: 1, color: '#3B55A8' })
+                .margin({ left: 12 })
+                .onClick(() => {
+                  this.playFromDetail(true);
+                })
+            }
+            Blank()
+            Text('关闭')
+              .fontSize(14)
+              .fontColor(MUTED)
+              .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+              .borderRadius(13)
+              .backgroundColor(CARD_2)
+              .onClick(() => {
+                this.closeDetail();
+              })
+          }
+          .width('100%')
+          .margin({ top: 22 })
+        }
+        .width('100%')
+        .padding({ left: 26, right: 26, top: 22, bottom: 24 })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width(740)
+      .borderRadius(24)
+      .clip(true)
+      .backgroundColor('#101829')
+      .border({ width: 1, color: '#2E3C66' })
+      .shadow({ radius: 40, color: '#99000000', offsetX: 0, offsetY: 18 })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ------------------------------------------------------------------ 添加 / 编辑媒体源浮层
+
+  private formIsEditing(): boolean {
+    return this.formEditingId.length > 0;
+  }
+
+  private formShowsTokenField(): boolean {
+    const info: SourceKindInfo = kindInfo(this.formKind);
+    if (info.authMode === 'token') { return true; }
+    return info.provider === Providers.EMBY;
+  }
+
+  @Builder
+  buildFormOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#D903060E')
+        .onClick(() => {
+          this.closeForm();
+        })
+
+      Column() {
+        Row() {
+          Column() {
+            Text(this.formIsEditing() ? '编辑媒体源' : '添加媒体源')
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TEXT)
+            Text('选择协议类型并填写连接信息，保存前会立即测试连接')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .margin({ top: 4 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Text('✕')
+            .fontSize(16)
+            .fontColor(MUTED)
+            .width(36)
+            .height(36)
+            .textAlign(TextAlign.Center)
+            .borderRadius(18)
+            .backgroundColor(CARD_2)
+            .onClick(() => {
+              this.closeForm();
+            })
+        }
+        .width('100%')
+        .padding({ left: 26, right: 22, top: 20, bottom: 14 })
+
+        Scroll() {
+          Column() {
+            Text('协议类型')
+              .fontSize(12)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(MUTED)
+              .margin({ bottom: 10 })
+              .width('100%')
+
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(SOURCE_KIND_LIST, (info: SourceKindInfo) => {
+                Column() {
+                  Row() {
+                    Text(info.glyph)
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#FFFFFF')
+                      .width(30)
+                      .height(30)
+                      .textAlign(TextAlign.Center)
+                      .borderRadius(9)
+                      .backgroundColor(info.accent)
+                    Column() {
+                      Text(info.label)
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.formKind === info.kind ? '#FFFFFF' : TEXT)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                      Text(info.tagline)
+                        .fontSize(10)
+                        .fontColor(this.formKind === info.kind ? '#CFE0FF' : DIM)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .margin({ top: 2 })
+                        .width('100%')
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+                    .margin({ left: 8 })
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                }
+                .width('100%')
+                .padding(9)
+                .borderRadius(12)
+                .backgroundColor(this.formKind === info.kind ? '#22335F' : CARD)
+                .border({ width: 1, color: this.formKind === info.kind ? info.accent : LINE })
+                .onClick(() => {
+                  if (this.formKind !== info.kind) {
+                    this.formKind = info.kind;
+                    this.formToken = '';
+                    this.formError = '';
+                  }
+                })
+              }, (info: SourceKindInfo) => info.kind)
+            }
+            .width('100%')
+            .margin({ left: -4, right: -4 })
+
+            Text(this.formKindInfo().notice)
+              .fontSize(12)
+              .fontColor(this.formKind === SourceKinds.UGREEN ? GOLD : '#AAB8DD')
+              .lineHeight(19)
+              .padding(12)
+              .borderRadius(12)
+              .backgroundColor(this.formKind === SourceKinds.UGREEN ? '#22FFC46B' : '#101B33')
+              .border({ width: 1, color: this.formKind === SourceKinds.UGREEN ? '#55FFC46B' : LINE })
+              .margin({ top: 10, bottom: 16 })
+              .width('100%')
+
+            Text('服务器地址')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(MUTED)
+              .width('100%')
+            TextInput({ placeholder: this.formKindInfo().urlHint, text: this.formUrl })
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .fontColor(TEXT)
+              .placeholderColor(DIM)
+              .backgroundColor('#0B1222')
+              .borderRadius(12)
+              .border({ width: 1, color: LINE })
+              .padding({ left: 14, right: 14 })
+              .margin({ top: 7, bottom: 14 })
+              .onChange((value: string) => {
+                this.formUrl = value;
+              })
+
+            Text('显示名称（可选）')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(MUTED)
+              .width('100%')
+            TextInput({ placeholder: '例如：客厅 Emby（留空则使用 ' + this.formKindInfo().label + '）', text: this.formName })
+              .width('100%')
+              .height(44)
+              .fontSize(14)
+              .fontColor(TEXT)
+              .placeholderColor(DIM)
+              .backgroundColor('#0B1222')
+              .borderRadius(12)
+              .border({ width: 1, color: LINE })
+              .padding({ left: 14, right: 14 })
+              .margin({ top: 7, bottom: 14 })
+              .onChange((value: string) => {
+                this.formName = value;
+              })
+
+            if (this.formKindInfo().authMode !== 'token') {
+              Text(this.formKind === SourceKinds.NAVIDROME ? 'Navidrome 用户名' : '用户名')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(MUTED)
+                .width('100%')
+              TextInput({ placeholder: '登录账号', text: this.formUser })
+                .width('100%')
+                .height(44)
+                .fontSize(14)
+                .fontColor(TEXT)
+                .placeholderColor(DIM)
+                .backgroundColor('#0B1222')
+                .borderRadius(12)
+                .border({ width: 1, color: LINE })
+                .padding({ left: 14, right: 14 })
+                .margin({ top: 7, bottom: 14 })
+                .onChange((value: string) => {
+                  this.formUser = value;
+                })
+
+              Text('密码')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(MUTED)
+                .width('100%')
+              TextInput({ placeholder: '登录密码', text: this.formPass })
+                .type(InputType.Password)
+                .width('100%')
+                .height(44)
+                .fontSize(14)
+                .fontColor(TEXT)
+                .placeholderColor(DIM)
+                .backgroundColor('#0B1222')
+                .borderRadius(12)
+                .border({ width: 1, color: LINE })
+                .padding({ left: 14, right: 14 })
+                .margin({ top: 7, bottom: 14 })
+                .onChange((value: string) => {
+                  this.formPass = value;
+                })
+            }
+
+            if (this.formShowsTokenField()) {
+              Text(this.formKindInfo().authMode === 'token' ? 'X-Plex-Token' : 'API Key / Token（可选，填写后可免密码登录）')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(MUTED)
+                .width('100%')
+              TextInput({ placeholder: this.formKindInfo().authMode === 'token' ? 'Plex 服务器访问令牌' : '留空则使用上方账号密码登录', text: this.formToken })
+                .type(InputType.Password)
+                .width('100%')
+                .height(44)
+                .fontSize(14)
+                .fontColor(TEXT)
+                .placeholderColor(DIM)
+                .backgroundColor('#0B1222')
+                .borderRadius(12)
+                .border({ width: 1, color: LINE })
+                .padding({ left: 14, right: 14 })
+                .margin({ top: 7, bottom: 6 })
+                .onChange((value: string) => {
+                  this.formToken = value;
+                })
+            }
+
+            if (this.formError.length > 0) {
+              Row() {
+                Text('!')
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(DANGER)
+                  .width(22)
+                  .height(22)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(11)
+                  .backgroundColor('#33FF7A7A')
+                Text(this.formError)
+                  .fontSize(13)
+                  .fontColor(DANGER)
+                  .lineHeight(19)
+                  .layoutWeight(1)
+                  .margin({ left: 10 })
+              }
+              .width('100%')
+              .padding(12)
+              .borderRadius(12)
+              .backgroundColor('#22FF7A7A')
+              .margin({ top: 10 })
+            }
+          }
+          .width('100%')
+          .padding({ left: 26, right: 26, top: 4, bottom: 12 })
+          .alignItems(HorizontalAlign.Start)
+        }
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .layoutWeight(1)
+
+        Row() {
+          Text('取消')
+            .fontSize(14)
+            .fontColor(MUTED)
+            .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+            .borderRadius(12)
+            .backgroundColor(CARD_2)
+            .onClick(() => {
+              this.closeForm();
+            })
+          Blank()
+          Text(this.formBusy ? '正在验证并连接…' : (this.formIsEditing() ? '保存并连接' : '测试并添加'))
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 26, right: 26, top: 12, bottom: 12 })
+            .borderRadius(12)
+            .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+            .opacity(this.formBusy ? 0.6 : 1)
+            .onClick(() => {
+              this.saveSourceForm();
+            })
+        }
+        .width('100%')
+        .padding({ left: 26, right: 26, top: 12, bottom: 18 })
+        .border({ width: { top: 1 }, color: LINE })
+      }
+      .width(720)
+      .height('90%')
+      .borderRadius(24)
+      .clip(true)
+      .backgroundColor('#0F1729')
+      .border({ width: 1, color: '#2E3C66' })
+      .shadow({ radius: 40, color: '#99000000', offsetX: 0, offsetY: 18 })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ------------------------------------------------------------------ 确认浮层
+
+  @Builder
+  buildConfirmOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#B303060E')
+        .onClick(() => {
+          this.closeConfirm();
+        })
+      Column() {
+        Text(this.confirmTitle)
+          .fontSize(19)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+          .width('100%')
+        Text(this.confirmBody)
+          .fontSize(14)
+          .fontColor(MUTED)
+          .lineHeight(22)
+          .margin({ top: 10 })
+          .width('100%')
+        Row() {
+          Text('取消')
+            .fontSize(14)
+            .fontColor(TEXT)
+            .padding({ left: 22, right: 22, top: 10, bottom: 10 })
+            .borderRadius(11)
+            .backgroundColor(CARD_2)
+            .onClick(() => {
+              this.closeConfirm();
+            })
+          Blank()
+          Text(this.confirmType === 'source' ? '删除媒体源' : '确认移除')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 22, right: 22, top: 10, bottom: 10 })
+            .borderRadius(11)
+            .backgroundColor(this.confirmType === 'source' ? '#B93A4A' : '#354A8C')
+            .onClick(() => {
+              this.confirmYes();
+            })
+        }
+        .width('100%')
+        .margin({ top: 22 })
+      }
+      .width(430)
+      .padding(24)
+      .borderRadius(22)
+      .backgroundColor('#101829')
+      .border({ width: 1, color: '#2E3C66' })
+      .shadow({ radius: 36, color: '#99000000', offsetX: 0, offsetY: 14 })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ------------------------------------------------------------------ 播放器宿主、悬浮小条与桌面歌词
+
+  private miniTitle(): string {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return d === null ? '' : d.title;
+  }
+
+  private miniSubtitle(): string {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null) { return ''; }
+    return d.subtitle.length > 0 ? d.subtitle : (d.badge.length > 0 ? d.badge : '正在播放');
+  }
+
+  private miniArtUrl(): string {
+    const i: MediaItem | null = this.playingItem;
+    return i === null ? '' : this.artUrlFor(i);
+  }
+
+  private miniArtSource(): string {
+    const i: MediaItem | null = this.playingItem;
+    return i === null ? '' : this.artSourceFor(i);
+  }
+
+  private miniBadge(): string {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null) { return '正在播放'; }
+    if (d.transcoded) { return '服务端转码'; }
+    return d.badge.length > 0 ? d.badge : '正在播放';
+  }
+
+  private desktopLyricSubText(): string {
+    const next: string = this.desktopLyricNext();
+    if (next.length > 0) { return next; }
+    return this.miniTitle() + ' — ' + this.miniSubtitle();
+  }
+
+  @Builder
+  buildNowPlayingMiniBar() {
+    Row() {
+      Text(this.playState === 'playing' ? '⏸' : '▶')
+        .fontSize(14)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#FFFFFF')
+        .width(36)
+        .height(36)
+        .textAlign(TextAlign.Center)
+        .borderRadius(18)
+        .backgroundColor('#3D5B8CFF')
+        .onClick(() => {
+          this.toggleMiniPlay();
+        })
+      Column() {
+        Text(this.miniTitle())
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(this.miniSubtitle() + ' · ' + (this.playState === 'playing' ? '正在播放' : this.playPauseLabel()))
+          .fontSize(10)
+          .fontColor(MUTED)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ top: 2 })
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .margin({ left: 10 })
+      Text('展开播放器 ›')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#CFE0FF')
+        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+        .borderRadius(10)
+        .backgroundColor('#22FFFFFF')
+        .margin({ left: 10 })
+    }
+    .width(430)
+    .height(58)
+    .padding({ left: 12, right: 12 })
+    .borderRadius(18)
+    .backgroundColor('#F2121C33')
+    .border({ width: 1, color: '#33456F' })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.reopenPlayer();
+    })
+  }
+
+  @Builder
+  buildPlayerHost() {
+    Stack() {
+      if (this.engineIsAudio()) {
+        this.buildAudioOverlay()
+      } else {
+        this.buildVideoOverlay()
+      }
+    }
+    .width(this.desktopMiniNormal ? '100%' : (this.miniVideoActive() ? this.miniW : '100%'))
+    .height(this.desktopMiniNormal ? '100%' : (this.miniVideoActive() ? this.miniH : '100%'))
+    .position(this.desktopMiniNormal ? { x: 0, y: 0 } :
+      (this.miniVideoActive() ? { x: this.miniX, y: this.miniY } : { x: 0, y: 0 }))
+    .borderRadius(this.desktopMiniNormal ? 0 : (this.miniVideoActive() ? 16 : 0))
+    .clip(this.desktopMiniNormal ? false : this.miniVideoActive())
+    .border({ width: this.miniVideoActive() && !this.desktopMiniNormal ? 1 : 0, color: '#4A63B8' })
+    .shadow(this.miniVideoActive() && !this.desktopMiniNormal ?
+      { radius: 28, color: '#AA000000', offsetX: 0, offsetY: 10 } :
+      { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
+    .zIndex(this.miniVideoActive() || this.desktopMiniNormal ? 40 : 0)
+    .opacity(this.playerMinimized ? 0 : 1)
+    .hitTestBehavior(this.playerMinimized ? HitTestMode.None : HitTestMode.Default)
+  }
+
+  @Builder
+  buildFloatingBar() {
+    Column() {
+      Row() {
+        // Drag handle + title area: press and drag anywhere here to move the floating bar.
+        Row() {
+          Text('⠿')
+            .fontSize(17)
+            .fontColor(this.floatLocked ? GOLD : MUTED)
+            .width(18)
+            .textAlign(TextAlign.Center)
+          Stack() {
+            RemoteImage({
+              url: this.miniArtUrl(),
+              sourceId: this.miniArtSource(),
+              radius: 10,
+              fallbackText: this.miniTitle()
+            })
+          }
+          .width(46)
+          .height(46)
+          .margin({ left: 6 })
+          Column() {
+            Row() {
+              Text(this.miniTitle())
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 190 })
+              if (this.queuePositionText().length > 0) {
+                Text(this.queuePositionText())
+                  .fontSize(10)
+                  .fontColor(DIM)
+                  .margin({ left: 8 })
+              }
+            }
+            .width('100%')
+            Text(this.miniSubtitle())
+              .fontSize(11)
+              .fontColor(MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .margin({ top: 3 })
+              .width('100%')
+            Text(this.floatLocked ? '位置已锁定' : '按住拖动 · 可锁定位置')
+              .fontSize(10)
+              .fontColor(this.floatLocked ? GOLD : DIM)
+              .margin({ top: 3 })
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          .margin({ left: 10 })
+        }
+        .layoutWeight(1)
+        .height('100%')
+        .alignItems(VerticalAlign.Center)
+        .gesture(
+          PanGesture({ direction: PanDirection.All, distance: 1 })
+            .onActionStart((event: GestureEvent) => {
+              this.beginFloatDrag();
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.updateFloatDrag(event.offsetX, event.offsetY);
+            })
+        )
+
+        if (this.engineIsAudio()) {
+          Text('⏮')
+            .fontSize(16)
+            .fontColor(TEXT)
+            .width(34)
+            .height(34)
+            .textAlign(TextAlign.Center)
+            .borderRadius(10)
+            .backgroundColor('rgba(255, 255, 255, 0.12)')
+            .margin({ left: 6 })
+            .onClick(() => {
+              this.previousTrack();
+            })
+        } else {
+          Text('−10')
+            .fontSize(11)
+            .fontColor(TEXT)
+            .width(38)
+            .height(34)
+            .textAlign(TextAlign.Center)
+            .borderRadius(10)
+            .backgroundColor('rgba(255, 255, 255, 0.12)')
+            .margin({ left: 6 })
+            .onClick(() => {
+              this.seekRelative(-10000);
+            })
+        }
+
+        Text(this.playPauseGlyph())
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .width(40)
+          .height(40)
+          .textAlign(TextAlign.Center)
+          .borderRadius(20)
+          .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+          .margin({ left: 6 })
+          .onClick(() => {
+            this.toggleMiniPlay();
+          })
+
+        if (this.engineIsAudio()) {
+          Text('⏭')
+            .fontSize(16)
+            .fontColor(TEXT)
+            .width(34)
+            .height(34)
+            .textAlign(TextAlign.Center)
+            .borderRadius(10)
+            .backgroundColor('rgba(255, 255, 255, 0.12)')
+            .margin({ left: 6 })
+            .onClick(() => {
+              this.advanceTrack(true);
+            })
+        } else {
+          Text('+10')
+            .fontSize(11)
+            .fontColor(TEXT)
+            .width(38)
+            .height(34)
+            .textAlign(TextAlign.Center)
+            .borderRadius(10)
+            .backgroundColor('rgba(255, 255, 255, 0.12)')
+            .margin({ left: 6 })
+            .onClick(() => {
+              this.seekRelative(10000);
+            })
+        }
+
+        Text(this.floatLocked ? '已锁' : '锁定')
+          .fontSize(11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.floatLocked ? GOLD : TEXT)
+          .width(48)
+          .height(34)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor(this.floatLocked ? 'rgba(255, 196, 107, 0.22)' : 'rgba(255, 255, 255, 0.12)')
+          .margin({ left: 8 })
+          .onClick(() => {
+            this.toggleFloatLock();
+          })
+
+        Text('展开')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TEXT)
+          .width(46)
+          .height(34)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor('#2A3A68')
+          .margin({ left: 6 })
+          .onClick(() => {
+            this.expandPlayer();
+          })
+
+        Text('✕')
+          .fontSize(13)
+          .fontColor('#FFD9D9')
+          .width(34)
+          .height(34)
+          .textAlign(TextAlign.Center)
+          .borderRadius(10)
+          .backgroundColor('#33203038')
+          .margin({ left: 6 })
+          .onClick(() => {
+            this.stopAndClosePlayer();
+          })
+      }
+      .width('100%')
+      .height(80)
+      .padding({ left: 12, right: 12 })
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        Row()
+          .width(`${this.playProgressPercent()}%`)
+          .height(4)
+          .backgroundColor(CYAN)
+      }
+      .width('100%')
+      .height(4)
+      .backgroundColor('#1E2944')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width(FLOAT_BAR_W)
+    .height(FLOAT_BAR_H)
+    .borderRadius(20)
+    .clip(true)
+    .backgroundColor(`rgba(16, 24, 43, ${clampFloatOpacity(this.settings.floatOpacity, DEFAULT_FLOAT_OPACITY)})`)
+    .border({ width: 1, color: this.floatLocked ? '#66FFC46B' : '#3D538E' })
+    .shadow({ radius: 28, color: '#AA000000', offsetX: 0, offsetY: 12 })
+    .position({ x: this.floatX, y: this.floatY })
+  }
+
+  @Builder
+  buildDesktopLyrics() {
+    Column() {
+      Row() {
+        // Drag handle for the lyrics overlay; lock freezes its position.
+        Row() {
+          Text('⠿')
+            .fontSize(14)
+            .fontColor(this.lyricLocked ? GOLD : MUTED)
+          Text('桌面歌词')
+            .fontSize(11)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(CYAN)
+            .margin({ left: 6 })
+          Text('· ' + this.desktopSourceName())
+            .fontSize(10)
+            .fontColor(DIM)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ left: 6 })
+            .layoutWeight(1)
+        }
+        .layoutWeight(1)
+        .height(26)
+        .alignItems(VerticalAlign.Center)
+        .gesture(
+          PanGesture({ direction: PanDirection.All, distance: 1 })
+            .onActionStart((event: GestureEvent) => {
+              this.beginLyricDrag();
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.updateLyricDrag(event.offsetX, event.offsetY);
+            })
+        )
+        Text(this.lyricLocked ? '已锁定' : '锁定')
+          .fontSize(10)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.lyricLocked ? GOLD : TEXT)
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+          .borderRadius(8)
+          .backgroundColor(this.lyricLocked ? '#332B1B' : '#223052')
+          .onClick(() => {
+            this.toggleLyricLock();
+          })
+        Text('关闭')
+          .fontSize(10)
+          .fontColor(MUTED)
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+          .borderRadius(8)
+          .backgroundColor('#223052')
+          .margin({ left: 6 })
+          .onClick(() => {
+            this.disableDesktopLyrics();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.desktopLyricText())
+        .fontSize(24)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#FFFFFF')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.Center)
+        .width('100%')
+        .margin({ top: 8 })
+
+      Text(this.desktopLyricSubText())
+        .fontSize(12)
+        .fontColor('#AEBDE4')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .textAlign(TextAlign.Center)
+        .width('100%')
+        .margin({ top: 5 })
+    }
+    .width(LYRIC_W)
+    .constraintSize({ minHeight: LYRIC_H })
+    .padding({ left: 20, right: 16, top: 12, bottom: 14 })
+    .borderRadius(22)
+    .backgroundColor(`rgba(16, 26, 48, ${clampFloatOpacity(this.settings.floatOpacity, DEFAULT_FLOAT_OPACITY)})`)
+    .border({ width: 1, color: this.lyricLocked ? '#66FFC46B' : '#4C6DE0' })
+    .shadow({ radius: 26, color: '#99000000', offsetX: 0, offsetY: 10 })
+    .position({ x: this.lyricX, y: this.lyricY })
+  }

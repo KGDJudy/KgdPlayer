@@ -1,0 +1,1025 @@
+
+  // ------------------------------------------------------------------ main content switch
+
+  @Builder
+  buildMain() {
+    if (this.nav === 'home') {
+      this.buildHome()
+    } else if (this.nav === 'libraries') {
+      this.buildLibraries()
+    } else if (this.nav === 'music') {
+      this.buildMusic()
+    } else if (this.nav === 'local') {
+      this.buildLocal()
+    } else if (this.nav === 'sources') {
+      this.buildSources()
+    } else if (this.nav === 'settings') {
+      this.buildSettings()
+    } else if (this.nav === 'search') {
+      this.buildSearch()
+    }
+  }
+
+  // ------------------------------------------------------------------ browse helpers
+
+  private pageIsSongList(): boolean {
+    if (this.pageItems.length === 0) { return false; }
+    for (let i = 0; i < this.pageItems.length; i++) {
+      if (this.pageItems[i].kind !== Kinds.SONG) { return false; }
+    }
+    return true;
+  }
+
+  private pageIsEpisodeList(): boolean {
+    if (this.pageItems.length === 0) { return false; }
+    for (let i = 0; i < this.pageItems.length; i++) {
+      if (this.pageItems[i].kind !== Kinds.EPISODE) { return false; }
+    }
+    return true;
+  }
+
+  private pageIsArtistList(): boolean {
+    if (this.pageItems.length === 0) { return false; }
+    for (let i = 0; i < this.pageItems.length; i++) {
+      if (this.pageItems[i].kind !== Kinds.ARTIST) { return false; }
+    }
+    return true;
+  }
+
+  // Song and artist lists are paged 20 rows at a time (prev / next pager); other browse
+  // pages keep the "加载更多" batch mounting.
+  private pageUsesPager(): boolean {
+    return this.pageIsSongList() || this.pageIsArtistList();
+  }
+
+  private isCurrentItem(id: string): boolean {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return d !== null && d.itemId === id;
+  }
+
+  private isCurrentEntry(item: MediaItem): boolean {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return d !== null && d.itemId === item.id && d.sourceId === item.sourceId;
+  }
+
+  private pageEmptyHint(): string {
+    if (this.crumbs.length === 0) { return '这里还没有内容'; }
+    const top: NavCrumb = this.crumbs[this.crumbs.length - 1];
+    if (top.item.id === '__all_songs__') { return '已连接的媒体源中没有可枚举的歌曲，或音乐库尚未完成扫描'; }
+    const k: string = top.item.kind;
+    if (k === Kinds.LIBRARY) { return '该媒体库为空，或服务器尚未完成扫描'; }
+    if (k === Kinds.SERIES || k === Kinds.SEASON) { return '没有找到可播放的剧集'; }
+    if (k === Kinds.ARTIST) { return '该艺人下没有专辑'; }
+    if (k === Kinds.ALBUM) { return '该专辑下没有歌曲'; }
+    return '没有找到内容';
+  }
+
+  private retryBrowse(): void {
+    if (this.crumbs.length === 0) { return; }
+    const top: NavCrumb = this.crumbs[this.crumbs.length - 1];
+    if (top.item.id === '__all_songs__') {
+      this.openAllSongs();
+      return;
+    }
+    this.loadItemPage(top.item, top.title, false);
+  }
+
+  @Builder
+  buildPageMore() {
+    Row() {
+      Text('加载更多（还有 ' + this.morePageItems() + ' 项）')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(TEXT)
+        .padding({ left: 20, right: 20, top: 10, bottom: 10 })
+        .borderRadius(11)
+        .backgroundColor(CARD_2)
+        .border({ width: 1, color: LINE })
+        .onClick(() => {
+          this.loadMorePageItems();
+        })
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Center)
+    .margin({ top: 6, bottom: 10 })
+  }
+
+  @Builder
+  buildMusicPager() {
+    Row() {
+      Text('‹ 上一页')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.pagerSafeIndex() > 0 ? TEXT : DIM)
+        .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+        .borderRadius(11)
+        .backgroundColor(this.pagerSafeIndex() > 0 ? CARD_2 : CARD)
+        .border({ width: 1, color: LINE })
+        .onClick(() => {
+          this.pagerGo(this.pagerSafeIndex() - 1);
+        })
+      Text('第 ' + (this.pagerSafeIndex() + 1) + ' / ' + this.pagerPageCount() + ' 页')
+        .fontSize(13)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(TEXT)
+        .margin({ left: 16, right: 16 })
+      Text('下一页 ›')
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.pagerSafeIndex() < this.pagerPageCount() - 1 ? TEXT : DIM)
+        .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+        .borderRadius(11)
+        .backgroundColor(this.pagerSafeIndex() < this.pagerPageCount() - 1 ? CARD_2 : CARD)
+        .border({ width: 1, color: LINE })
+        .onClick(() => {
+          this.pagerGo(this.pagerSafeIndex() + 1);
+        })
+      Text('共 ' + this.pageItems.length + ' 项 · 每页 ' + MUSIC_PAGE_SIZE + ' 项')
+        .fontSize(12)
+        .fontColor(DIM)
+        .margin({ left: 16 })
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Center)
+    .margin({ top: 8, bottom: 12 })
+  }
+
+  // ------------------------------------------------------------------ 影视库
+
+  @Builder
+  buildLibraries() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      this.buildHomeWall()
+      Scroll() {
+        Column() {
+        if (this.crumbs.length > 0) {
+          Row() {
+            Text('‹ 返回')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TEXT)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .borderRadius(9)
+              .backgroundColor(CARD_2)
+              .onClick(() => {
+                this.onCrumbBack();
+              })
+            ForEach(this.crumbs, (c: NavCrumb, index: number) => {
+              Text('›')
+                .fontSize(14)
+                .fontColor(DIM)
+                .margin({ left: 8, right: 8 })
+              Text(c.title)
+                .fontSize(13)
+                .fontColor(index === this.crumbs.length - 1 ? TEXT : MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 190 })
+                .onClick(() => {
+                  this.onCrumb(index);
+                })
+            }, (c: NavCrumb, index: number) => index + ':' + c.title)
+            Blank()
+            Text('刷新')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .borderRadius(9)
+              .backgroundColor(CARD)
+              .onClick(() => {
+                this.retryBrowse();
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 16 })
+
+          Text(this.pageTitle)
+            .fontSize(25)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+            .margin({ bottom: 6 })
+          Text(!this.pageLoading && this.pageError.length === 0 ? this.pageItems.length + ' 项内容' : ' ')
+            .fontSize(12)
+            .fontColor(DIM)
+            .margin({ bottom: 18 })
+
+          if (this.pageLoading) {
+            Column() {
+              Text('◌')
+                .fontSize(30)
+                .fontColor(CYAN)
+              Text('正在加载…')
+                .fontSize(14)
+                .fontColor(MUTED)
+                .margin({ top: 10 })
+            }
+            .width('100%')
+            .padding(44)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+          } else if (this.pageError.length > 0) {
+            Column() {
+              Text('加载失败')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.pageError)
+                .fontSize(13)
+                .fontColor(DANGER)
+                .margin({ top: 8 })
+              Text('重试')
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .padding({ left: 18, right: 18, top: 8, bottom: 8 })
+                .borderRadius(10)
+                .backgroundColor('#3A4E92')
+                .margin({ top: 16 })
+                .onClick(() => {
+                  this.retryBrowse();
+                })
+            }
+            .width('100%')
+            .padding(34)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else if (this.pageItems.length === 0) {
+            Column() {
+              Text('∅')
+                .fontSize(30)
+                .fontColor(DIM)
+              Text(this.pageEmptyHint())
+                .fontSize(14)
+                .fontColor(MUTED)
+                .margin({ top: 10 })
+            }
+            .width('100%')
+            .padding(44)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+          } else if (this.pageIsSongList()) {
+            Column() {
+              ForEach(this.visiblePageItems(), (it: MediaItem, index: number) => {
+                Row() {
+                  Text(`${this.pagerOffset() + index + 1}`)
+                    .fontSize(12)
+                    .fontColor(DIM)
+                    .width(28)
+                    .textAlign(TextAlign.Center)
+                  Stack() {
+                    RemoteImage({
+                      url: this.artUrlFor(it),
+                      sourceId: this.artSourceFor(it),
+                      radius: 9,
+                      fallbackText: it.title
+                    })
+                  }
+                  .width(46)
+                  .height(46)
+                  Text(it.title)
+                    .fontSize(14)
+                    .fontWeight(this.isCurrentEntry(it) ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(this.isCurrentEntry(it) ? CYAN : TEXT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                    .margin({ left: 14 })
+                  Text(it.subtitle === undefined ? '' : it.subtitle)
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width(220)
+                    .margin({ left: 14 })
+                  Text(it.extra === undefined ? '' : it.extra.toUpperCase())
+                    .fontSize(10)
+                    .fontColor(DIM)
+                    .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+                    .borderRadius(6)
+                    .backgroundColor('#00000000')
+                    .border({ width: 1, color: LINE })
+                    .width(56)
+                    .textAlign(TextAlign.Center)
+                  Text(this.sourceNameOf(it.sourceId))
+                    .fontSize(11)
+                    .fontColor(DIM)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width(112)
+                    .margin({ left: 10 })
+                  Text(formatTime(it.durationMs === undefined ? 0 : it.durationMs))
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .width(64)
+                    .textAlign(TextAlign.End)
+                  Text(this.isCurrentEntry(it) && this.playState === 'playing' ? '❚❚' : '▶')
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .width(34)
+                    .height(34)
+                    .textAlign(TextAlign.Center)
+                    .borderRadius(17)
+                    .backgroundColor('#2C3C72')
+                    .margin({ left: 14 })
+                }
+                .width('100%')
+                .padding({ left: 8, right: 12, top: 8, bottom: 8 })
+                .borderRadius(14)
+                .backgroundColor(this.isCurrentEntry(it) ? '#17233F' : CARD)
+                .margin({ bottom: 8 })
+                .onClick(() => {
+                  this.playSongFromItems(it, this.pageItems);
+                })
+              }, (it: MediaItem, index: number) => it.sourceId + ':' + it.id + ':' + index)
+            }
+            .width('100%')
+          } else if (this.pageIsEpisodeList()) {
+            Column() {
+              ForEach(this.visiblePageItems(), (it: MediaItem) => {
+                Row() {
+                  Stack() {
+                    RemoteImage({
+                      url: this.artUrlFor(it),
+                      sourceId: this.artSourceFor(it),
+                      radius: 12,
+                      wide: true,
+                      fallbackText: it.title
+                    })
+                  }
+                  .width(132)
+                  .height(76)
+                  Column() {
+                    Row() {
+                      Text(it.title)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.isCurrentEntry(it) ? CYAN : TEXT)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      Text(formatTime(it.durationMs === undefined ? 0 : it.durationMs))
+                        .fontSize(12)
+                        .fontColor(MUTED)
+                        .margin({ left: 10 })
+                    }
+                    .width('100%')
+                    Text(it.subtitle === undefined || it.subtitle.length === 0 ? '第 ' + (it.index === undefined ? 1 : it.index) + ' 集' : it.subtitle)
+                      .fontSize(12)
+                      .fontColor(MUTED)
+                      .margin({ top: 4 })
+                      .width('100%')
+                    if (it.overview !== undefined && it.overview.length > 0) {
+                      Text(it.overview)
+                        .fontSize(12)
+                        .fontColor(DIM)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .lineHeight(18)
+                        .margin({ top: 6 })
+                        .width('100%')
+                    }
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  .margin({ left: 16 })
+                  Text('▶')
+                    .fontSize(13)
+                    .fontColor('#FFFFFF')
+                    .width(36)
+                    .height(36)
+                    .textAlign(TextAlign.Center)
+                    .borderRadius(18)
+                    .backgroundColor('#2C3C72')
+                    .margin({ left: 12 })
+                }
+                .width('100%')
+                .padding(12)
+                .borderRadius(16)
+                .backgroundColor(this.isCurrentEntry(it) ? '#17233F' : CARD)
+                .margin({ bottom: 10 })
+                .onClick(() => {
+                  this.startPlayback(it, false, false);
+                })
+              }, (it: MediaItem) => it.sourceId + ':' + it.id)
+            }
+            .width('100%')
+          } else {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.visiblePageItems(), (it: MediaItem) => {
+                Column() {
+                  MediaCard({
+                    item: it,
+                    artUrl: this.artUrlFor(it),
+                    artSourceId: this.artSourceFor(it),
+                    showProgress: true,
+                    onTap: (x: MediaItem) => {
+                      this.onItemTap(x);
+                    }
+                  })
+                }
+                .width('20%')
+                .padding({ right: 16, bottom: 22 })
+              }, (it: MediaItem) => it.sourceId + ':' + it.id + ':' + (it.progress === undefined ? 0 : it.progress) + ':' + (it.poster === undefined ? 0 : it.poster.length))
+            }
+            .width('100%')
+          }
+          if (this.pageUsesPager() && this.pageItems.length > MUSIC_PAGE_SIZE) {
+            this.buildMusicPager()
+          }
+          if (this.morePageItems() > 0) {
+            this.buildPageMore()
+          }
+        } else {
+          Row() {
+            Column() {
+              Text('影视库')
+                .fontSize(25)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.connectedIds.length > 0 ? '已连接 ' + this.connectedIds.length + ' 个源 · 共 ' + this.videoLibraries().length + ' 个影视库' : '连接媒体源后在这里浏览全部媒体库')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ top: 5 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            Blank()
+            Text('＋ 添加媒体源')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TEXT)
+              .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+              .borderRadius(11)
+              .backgroundColor(CARD_2)
+              .border({ width: 1, color: LINE })
+              .onClick(() => {
+                this.openAddSource();
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 22 })
+
+          if (this.connectedIds.length === 0) {
+            Column() {
+              Text('还没有连接媒体源')
+                .fontSize(18)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text('添加 Emby、Jellyfin、Plex、飞牛影视等媒体服务器后，即可在这里按媒体库浏览电影、剧集与音乐。')
+                .fontSize(13)
+                .fontColor(MUTED)
+                .lineHeight(21)
+                .margin({ top: 8 })
+                .width('72%')
+              Text('添加媒体源')
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .padding({ left: 22, right: 22, top: 11, bottom: 11 })
+                .borderRadius(12)
+                .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+                .margin({ top: 18 })
+                .onClick(() => {
+                  this.openAddSource();
+                })
+            }
+            .width('100%')
+            .padding(38)
+            .borderRadius(22)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else if (this.feedLoading && this.videoLibraries().length === 0) {
+            this.buildFeedLoading()
+          } else if (this.videoLibraries().length === 0) {
+            Column() {
+              Text('没有发现媒体库')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.feedError.length > 0 ? this.feedError : '服务器上没有可用的媒体库，请先在服务器端创建并扫描媒体库。')
+                .fontSize(13)
+                .fontColor(MUTED)
+                .margin({ top: 8 })
+                .lineHeight(20)
+              Text('刷新媒体库')
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                .borderRadius(10)
+                .backgroundColor('#3A4E92')
+                .margin({ top: 16 })
+                .onClick(() => {
+                  this.loadFeed();
+                })
+            }
+            .width('100%')
+            .padding(34)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else {
+            this.buildHeroSection()
+            this.buildResumeSection()
+            Row() {
+              Text('媒体库')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.videoLibraries().length + ' 个')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ left: 10 })
+              Blank()
+              Text('＋ 添加媒体源')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .onClick(() => {
+                  this.openAddSource();
+                })
+            }
+            .width('100%')
+            .margin({ bottom: 16 })
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.videoLibraries(), (lib: LibraryInfo, index: number) => {
+                Column() {
+                  LibraryCard({
+                    lib: lib,
+                    accent: this.libraryAccent(index),
+                    onTap: (x: LibraryInfo) => {
+                      this.openLibrary(x);
+                    }
+                  })
+                }
+                .width('25%')
+                .padding({ right: 18, bottom: 20 })
+              }, (lib: LibraryInfo, index: number) => (lib.sourceId === undefined ? '' : lib.sourceId) + ':' + lib.id + ':' + index)
+            }
+            .width('100%')
+            this.buildLatestSection()
+            this.buildShelvesSection()
+          }
+        }
+      }
+      .width('100%')
+      .padding({ left: 28, right: 28, top: 8, bottom: 40 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .height('100%')
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .alignContent(Alignment.TopStart)
+  }
+
+  // ------------------------------------------------------------------ 音乐
+
+  @Builder
+  buildMusic() {
+    Scroll() {
+      Column() {
+        if (this.crumbs.length > 0) {
+          Row() {
+            Text('‹ 返回')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TEXT)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .borderRadius(9)
+              .backgroundColor(CARD_2)
+              .onClick(() => {
+                this.onCrumbBack();
+              })
+            ForEach(this.crumbs, (c: NavCrumb, index: number) => {
+              Text('›')
+                .fontSize(14)
+                .fontColor(DIM)
+                .margin({ left: 8, right: 8 })
+              Text(c.title)
+                .fontSize(13)
+                .fontColor(index === this.crumbs.length - 1 ? TEXT : MUTED)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 190 })
+                .onClick(() => {
+                  this.onCrumb(index);
+                })
+            }, (c: NavCrumb, index: number) => index + ':' + c.title)
+            Blank()
+            Text('刷新')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+              .borderRadius(9)
+              .backgroundColor(CARD)
+              .onClick(() => {
+                this.retryBrowse();
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 16 })
+
+          Text(this.pageTitle)
+            .fontSize(25)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+            .margin({ bottom: 6 })
+          Text(!this.pageLoading && this.pageError.length === 0 ? this.pageItems.length + ' 项内容' : ' ')
+            .fontSize(12)
+            .fontColor(DIM)
+            .margin({ bottom: 18 })
+
+          if (this.pageLoading) {
+            Column() {
+              Text('◌')
+                .fontSize(30)
+                .fontColor(CYAN)
+              Text('正在加载…')
+                .fontSize(14)
+                .fontColor(MUTED)
+                .margin({ top: 10 })
+            }
+            .width('100%')
+            .padding(44)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+          } else if (this.pageError.length > 0) {
+            Column() {
+              Text('加载失败')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.pageError)
+                .fontSize(13)
+                .fontColor(DANGER)
+                .margin({ top: 8 })
+              Text('重试')
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .padding({ left: 18, right: 18, top: 8, bottom: 8 })
+                .borderRadius(10)
+                .backgroundColor('#3A4E92')
+                .margin({ top: 16 })
+                .onClick(() => {
+                  this.retryBrowse();
+                })
+            }
+            .width('100%')
+            .padding(34)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else if (this.pageItems.length === 0) {
+            Column() {
+              Text('∅')
+                .fontSize(30)
+                .fontColor(DIM)
+              Text(this.pageEmptyHint())
+                .fontSize(14)
+                .fontColor(MUTED)
+                .margin({ top: 10 })
+            }
+            .width('100%')
+            .padding(44)
+            .borderRadius(20)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+          } else if (this.pageIsSongList()) {
+            Column() {
+              ForEach(this.visiblePageItems(), (it: MediaItem, index: number) => {
+                Row() {
+                  Text(`${this.pagerOffset() + index + 1}`)
+                    .fontSize(12)
+                    .fontColor(DIM)
+                    .width(28)
+                    .textAlign(TextAlign.Center)
+                  Stack() {
+                    RemoteImage({
+                      url: this.artUrlFor(it),
+                      sourceId: this.artSourceFor(it),
+                      radius: 9,
+                      fallbackText: it.title
+                    })
+                  }
+                  .width(46)
+                  .height(46)
+                  Text(it.title)
+                    .fontSize(14)
+                    .fontWeight(this.isCurrentEntry(it) ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(this.isCurrentEntry(it) ? CYAN : TEXT)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                    .margin({ left: 14 })
+                  Text(it.subtitle === undefined ? '' : it.subtitle)
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width(220)
+                    .margin({ left: 14 })
+                  Text(it.extra === undefined ? '' : it.extra.toUpperCase())
+                    .fontSize(10)
+                    .fontColor(DIM)
+                    .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+                    .borderRadius(6)
+                    .border({ width: 1, color: LINE })
+                    .width(56)
+                    .textAlign(TextAlign.Center)
+                  Text(formatTime(it.durationMs === undefined ? 0 : it.durationMs))
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .width(64)
+                    .textAlign(TextAlign.End)
+                  Text(this.isCurrentEntry(it) && this.playState === 'playing' ? '❚❚' : '▶')
+                    .fontSize(12)
+                    .fontColor('#FFFFFF')
+                    .width(34)
+                    .height(34)
+                    .textAlign(TextAlign.Center)
+                    .borderRadius(17)
+                    .backgroundColor('#2C3C72')
+                    .margin({ left: 14 })
+                }
+                .width('100%')
+                .padding({ left: 8, right: 12, top: 8, bottom: 8 })
+                .borderRadius(14)
+                .backgroundColor(this.isCurrentEntry(it) ? '#17233F' : CARD)
+                .margin({ bottom: 8 })
+                .onClick(() => {
+                  this.playSongFromItems(it, this.pageItems);
+                })
+              }, (it: MediaItem, index: number) => it.sourceId + ':' + it.id + ':' + index)
+            }
+            .width('100%')
+          } else {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.visiblePageItems(), (it: MediaItem) => {
+                Column() {
+                  MediaCard({
+                    item: it,
+                    artUrl: this.artUrlFor(it),
+                    artSourceId: this.artSourceFor(it),
+                    onTap: (x: MediaItem) => {
+                      this.onItemTap(x);
+                    }
+                  })
+                }
+                .width('20%')
+                .padding({ right: 16, bottom: 22 })
+              }, (it: MediaItem) => it.sourceId + ':' + it.id + ':' + (it.poster === undefined ? 0 : it.poster.length))
+            }
+            .width('100%')
+          }
+          if (this.pageUsesPager() && this.pageItems.length > MUSIC_PAGE_SIZE) {
+            this.buildMusicPager()
+          }
+        } else {
+          Row() {
+            Column() {
+              Text('音乐')
+                .fontSize(25)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text('专辑、歌曲与同步歌词')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ top: 5 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            Blank()
+            Text('刷新')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+              .borderRadius(10)
+              .backgroundColor(CARD)
+              .onClick(() => {
+                if (this.connected) { this.loadFeed(); }
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 22 })
+
+          if (this.connectedIds.length === 0) {
+            Column() {
+              Text('先连接一个音乐媒体源')
+                .fontSize(18)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text('支持 Navidrome / Subsonic、Emby / Jellyfin 音乐库与 Plex 音乐库，也可以直接播放本地音乐。')
+                .fontSize(13)
+                .fontColor(MUTED)
+                .lineHeight(21)
+                .margin({ top: 8 })
+                .width('76%')
+              Row() {
+                Text('添加媒体源')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+                  .borderRadius(12)
+                  .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+                  .onClick(() => {
+                    this.openAddSource();
+                  })
+                Text('本地音乐')
+                  .fontSize(14)
+                  .fontColor(TEXT)
+                  .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+                  .borderRadius(12)
+                  .backgroundColor(CARD_2)
+                  .margin({ left: 12 })
+                  .onClick(() => {
+                    this.localTab = 'audio';
+                    this.goNav('local');
+                  })
+              }
+              .margin({ top: 18 })
+            }
+            .width('100%')
+            .padding(36)
+            .borderRadius(22)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else if (this.feedLoading && this.feed.libraries.length === 0 && this.feed.latest.length === 0) {
+            this.buildFeedLoading()
+          } else if (this.musicLibraries().length === 0 && this.musicLatest().length === 0) {
+            Column() {
+              Text('已连接的媒体源没有音乐内容')
+                .fontSize(17)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text('在「' + this.connectedNames() + '」中没有发现音乐库。你可以连接 Navidrome 等音乐源，或使用「全部歌曲」尝试枚举，或在本地媒体中添加音乐文件。')
+                .fontSize(13)
+                .fontColor(MUTED)
+                .lineHeight(21)
+                .margin({ top: 8 })
+                .width('80%')
+              Row() {
+                Text('浏览全部歌曲')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+                  .onClick(() => {
+                    this.openAllSongs();
+                  })
+                Text('浏览全部媒体库')
+                  .fontSize(13)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor('#3A4E92')
+                  .margin({ left: 12 })
+                  .onClick(() => {
+                    this.goNav('libraries');
+                  })
+                Text('添加本地音乐')
+                  .fontSize(13)
+                  .fontColor(TEXT)
+                  .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor(CARD_2)
+                  .margin({ left: 12 })
+                  .onClick(() => {
+                    this.localTab = 'audio';
+                    this.goNav('local');
+                  })
+              }
+              .margin({ top: 18 })
+            }
+            .width('100%')
+            .padding(36)
+            .borderRadius(22)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Start)
+          } else {
+            Row() {
+              Row() {
+                Text('♫')
+                  .fontSize(24)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .width(56)
+                  .height(56)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(16)
+                  .linearGradient({ angle: 140, colors: [['#5B7CFF', 0.0], ['#8A4DFF', 1.0]] })
+                Column() {
+                  Text('全部歌曲')
+                    .fontSize(18)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(TEXT)
+                  Text('聚合全部已连接音乐源的歌曲 · 支持上一首 / 下一首与播放模式')
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .margin({ top: 5 })
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                .margin({ left: 16 })
+                Text('进入  ›')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+                  .borderRadius(11)
+                  .backgroundColor('#2C3C72')
+              }
+              .layoutWeight(1)
+              .padding(16)
+              .borderRadius(18)
+              .backgroundColor('#131D38')
+              .border({ width: 1, color: '#314884' })
+              .onClick(() => {
+                this.openAllSongs();
+              })
+            }
+            .width('100%')
+            .margin({ bottom: 22 })
+
+            if (this.musicLibraries().length > 0) {
+              Text('音乐库')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+                .margin({ bottom: 16 })
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.musicLibraries(), (lib: LibraryInfo, index: number) => {
+                  Column() {
+                    LibraryCard({
+                      lib: lib,
+                      accent: this.libraryAccent(index + 1),
+                      onTap: (x: LibraryInfo) => {
+                        this.openLibrary(x);
+                      }
+                    })
+                  }
+                  .width('25%')
+                  .padding({ right: 18, bottom: 20 })
+                }, (lib: LibraryInfo, index: number) => (lib.sourceId === undefined ? '' : lib.sourceId) + ':' + lib.id + ':' + index)
+              }
+              .width('100%')
+              .margin({ bottom: 12 })
+            }
+            if (this.musicLatest().length > 0) {
+              Text('最近添加')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+                .margin({ bottom: 16 })
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.musicLatest(), (it: MediaItem) => {
+                  Column() {
+                    MediaCard({
+                      item: it,
+                      artUrl: this.artUrlFor(it),
+                      artSourceId: this.artSourceFor(it),
+                      onTap: (x: MediaItem) => {
+                        this.onItemTap(x);
+                      }
+                    })
+                    Text(this.sourceNameOf(it.sourceId))
+                      .fontSize(10)
+                      .fontColor(DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .margin({ top: 4 })
+                      .width('100%')
+                  }
+                  .width('20%')
+                  .padding({ right: 16, bottom: 22 })
+                }, (it: MediaItem) => it.sourceId + ':' + it.id)
+              }
+              .width('100%')
+            }
+          }
+          if (this.morePageItems() > 0) {
+            this.buildPageMore()
+          }
+        }
+      }
+      .width('100%')
+      .padding({ left: 28, right: 28, top: 14, bottom: 40 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .layoutWeight(1)
+  }

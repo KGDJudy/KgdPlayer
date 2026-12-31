@@ -1,0 +1,8 @@
+{
+  "modelVersion": "6.1.1",
+  "description": "KgdPlayer - All-in-one video and music player for KaihongOS Desktop (x86_64)",
+  "dependencies": {
+  },
+  "devDependencies": {
+  }
+}

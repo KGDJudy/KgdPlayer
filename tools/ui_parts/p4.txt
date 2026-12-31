@@ -1,0 +1,1238 @@
+
+  // ------------------------------------------------------------------ shell
+
+  private navEntries(): NavEntry[] {
+    return NAV_ENTRIES;
+  }
+
+  private sectionTitle(): string {
+    if (this.nav === 'home') { return '首页'; }
+    if (this.nav === 'libraries') { return '影视库'; }
+    if (this.nav === 'music') { return '音乐'; }
+    if (this.nav === 'local') { return '本地媒体'; }
+    if (this.nav === 'sources') { return '媒体源'; }
+    if (this.nav === 'settings') { return '设置'; }
+    if (this.nav === 'search') { return '搜索'; }
+    return 'KgdPlayer';
+  }
+
+  private libraryAccent(index: number): string {
+    const palette: string[] = ['#4F6BFF', '#8B5CF6', '#0EA5E9', '#EC4899', '#F59E0B', '#10B981'];
+    return palette[index % palette.length];
+  }
+
+  private videoLatest(): MediaItem[] {
+    const out: MediaItem[] = [];
+    for (let i = 0; i < this.feed.latest.length; i++) {
+      const k: string = this.feed.latest[i].kind;
+      if (k === Kinds.MOVIE || k === Kinds.SERIES || k === Kinds.EPISODE || k === Kinds.VIDEO) {
+        out.push(this.feed.latest[i]);
+      }
+    }
+    return out;
+  }
+
+  private videoResume(): MediaItem[] {
+    const out: MediaItem[] = [];
+    for (let i = 0; i < this.feed.resume.length; i++) {
+      if (this.feed.resume[i].kind !== Kinds.SONG && this.feed.resume[i].kind !== Kinds.ALBUM) {
+        out.push(this.feed.resume[i]);
+      }
+    }
+    return out;
+  }
+
+  private videoLibraries(): LibraryInfo[] {
+    const out: LibraryInfo[] = [];
+    for (let i = 0; i < this.feed.libraries.length; i++) {
+      if (this.feed.libraries[i].type !== 'music') { out.push(this.feed.libraries[i]); }
+    }
+    return out;
+  }
+
+  private heroSafeIndex(): number {
+    const n: number = this.recItems.length;
+    if (n <= 0) { return -1; }
+    let i: number = this.heroIndex % n;
+    if (i < 0) { i += n; }
+    return i;
+  }
+
+  private heroItem(): MediaItem | null {
+    const i: number = this.heroSafeIndex();
+    if (i < 0) { return null; }
+    return this.recItems[i];
+  }
+
+  private heroSelect(index: number): void {
+    if (index < 0 || index >= this.recItems.length) { return; }
+    this.heroIndex = index;
+  }
+
+  private heroTitle(): string {
+    const h: MediaItem | null = this.heroItem();
+    return h === null ? '' : h.title;
+  }
+
+  private heroSubtitle(): string {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return ''; }
+    return h.subtitle === undefined ? '' : h.subtitle;
+  }
+
+  private heroSourceName(): string {
+    const h: MediaItem | null = this.heroItem();
+    return h === null ? '' : this.sourceNameOf(h.sourceId);
+  }
+
+  private heroOverview(): string {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return ''; }
+    const o: string = h.overview === undefined ? '' : h.overview;
+    if (o.length > 0) { return o; }
+    return this.heroSubtitle().length > 0 ? this.heroSubtitle() : '来自 ' + this.heroSourceName() + ' 的推荐内容';
+  }
+
+  private heroMeta(): string {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return ''; }
+    const bits: string[] = [];
+    const r: string = ratingText(h.rating);
+    if (r.length > 0) { bits.push(r); }
+    if (h.year !== undefined && h.year.length > 0) { bits.push(h.year); }
+    const kb: string = kindBadge(h.kind);
+    if (kb.length > 0) { bits.push(kb); }
+    if (h.durationMs !== undefined && h.durationMs > 0) {
+      const rt: string = formatRuntime(h.durationMs);
+      if (rt.length > 0) { bits.push(rt); }
+    }
+    if (h.sourceId.length > 0) { bits.push(this.sourceNameOf(h.sourceId)); }
+    return bits.join('  ·  ');
+  }
+
+  // True when the hero item has no wide backdrop and would fall back to its portrait poster.
+  private heroPosterOnly(): boolean {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return false; }
+    if (this.settings.coverTemplate.trim().length > 0) { return false; }
+    const b: string = h.backdrop === undefined ? '' : h.backdrop;
+    return b.length === 0;
+  }
+
+  private heroBackdropUrl(): string {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return ''; }
+    const u: string = this.backdropFor(h);
+    // Poster fallback: ask fnOS for a larger rendition so the hero poster is not blurry.
+    if (this.heroPosterOnly()) {
+      return u.split('w=500').join('w=1280');
+    }
+    return u;
+  }
+
+  private heroBackdropSource(): string {
+    const h: MediaItem | null = this.heroItem();
+    return h === null ? '' : this.backdropSourceFor(h);
+  }
+
+  private heroPlayLabel(): string {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return '立即播放'; }
+    if (isPlayableKind(h.kind) && h.kind !== Kinds.SERIES && h.kind !== Kinds.SEASON) {
+      const n: number = normalizeProgress(h.progress);
+      return n > 0 ? '继续播放 · ' + Math.round(n * 100) + '%' : '立即播放';
+    }
+    if (h.kind === Kinds.SERIES) { return '查看剧集'; }
+    return '浏览内容';
+  }
+
+  private heroOnPlay(): void {
+    const h: MediaItem | null = this.heroItem();
+    if (h === null) { return; }
+    if (isPlayableKind(h.kind) && h.kind !== Kinds.SERIES && h.kind !== Kinds.SEASON) {
+      this.startPlayback(h, false, false);
+    } else {
+      this.onItemTap(h);
+    }
+  }
+
+  private videoResumeRow(): MediaItem[] {
+    const out: MediaItem[] = [];
+    const seen: string[] = [];
+    const src: MediaItem[] = this.videoResume();
+    for (let i = 0; i < src.length && out.length < HOME_RESUME_ROW_MAX; i++) {
+      const k: string = src[i].sourceId + ':' + src[i].id;
+      if (seen.indexOf(k) >= 0) { continue; }
+      seen.push(k);
+      out.push(src[i]);
+    }
+    return out;
+  }
+
+  private videoLatestRow(): MediaItem[] {
+    const out: MediaItem[] = [];
+    const seen: string[] = [];
+    const src: MediaItem[] = this.videoLatest();
+    for (let i = 0; i < src.length && out.length < HOME_LATEST_ROW_MAX; i++) {
+      const k: string = src[i].sourceId + ':' + src[i].id;
+      if (seen.indexOf(k) >= 0) { continue; }
+      seen.push(k);
+      out.push(src[i]);
+    }
+    return out;
+  }
+
+  private progressPercent(item: MediaItem): number {
+    const p: number = item.progress === undefined ? 0 : item.progress;
+    const v: number = p > 1 ? p / 100 : p;
+    if (!(v > 0)) { return 0; }
+    if (v >= 1) { return 100; }
+    return Math.round(v * 100);
+  }
+
+  private resumeInfo(item: MediaItem): string {
+    const pct: number = this.progressPercent(item);
+    const d: number = item.durationMs === undefined ? 0 : item.durationMs;
+    if (d > 0 && pct > 0 && pct < 100) {
+      const remain: number = Math.max(0, Math.round(d * (1 - pct / 100)));
+      return '已看 ' + pct + '% · 剩余 ' + formatTime(remain);
+    }
+    if (pct >= 100) { return '已看完'; }
+    return pct > 0 ? '已看 ' + pct + '%' : '继续观看';
+  }
+
+  private posterBadge(item: MediaItem): string {
+    const r: string = ratingText(item.rating);
+    if (r.length > 0) { return r; }
+    return kindBadge(item.kind);
+  }
+
+  private posterSub(item: MediaItem): string {
+    const bits: string[] = [];
+    if (item.year !== undefined && item.year.length > 0) { bits.push(item.year); }
+    const sub: string = item.subtitle === undefined ? '' : item.subtitle;
+    if (sub.length > 0) {
+      bits.push(sub);
+    } else {
+      const kb: string = kindBadge(item.kind);
+      if (kb.length > 0) { bits.push(kb); }
+    }
+    return bits.join(' · ');
+  }
+
+  private musicLatest(): MediaItem[] {
+    const out: MediaItem[] = [];
+    for (let i = 0; i < this.feed.latest.length; i++) {
+      const k: string = this.feed.latest[i].kind;
+      if (k === Kinds.ALBUM || k === Kinds.SONG || k === Kinds.ARTIST) {
+        out.push(this.feed.latest[i]);
+      }
+    }
+    return out;
+  }
+
+  private musicLibraries(): LibraryInfo[] {
+    const out: LibraryInfo[] = [];
+    for (let i = 0; i < this.feed.libraries.length; i++) {
+      if (this.feed.libraries[i].type === 'music') { out.push(this.feed.libraries[i]); }
+    }
+    return out;
+  }
+
+  @Builder
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Row() {
+        this.buildSidebar()
+        Column() {
+          this.buildTopBar()
+          this.buildMain()
+        }
+        .layoutWeight(1)
+        .height('100%')
+        .backgroundColor(BG)
+      }
+      .width('100%')
+      .height('100%')
+
+      if (this.detailOpen && this.detailItem !== null) {
+        this.buildDetailOverlay()
+      }
+      if (this.formOpen) {
+        this.buildFormOverlay()
+      }
+      if (this.confirmOpen) {
+        this.buildConfirmOverlay()
+      }
+      // The player host stays mounted even when minimized so the XComponent surface
+      // remains alive for video. The floating bar / desktop lyrics are system-level
+      // TYPE_FLOAT windows; the in-app overlays below are fallbacks rendered only when the
+      // system window could not be created (missing permission / unsupported device).
+      if (this.playerOpen && this.playingDesc !== null) {
+        this.buildPlayerHost()
+      }
+      // Compact "now playing" bar shown after the user collapses the player page back to the
+      // previous page ("收起"): playback continues and one tap reopens the full player.
+      if (this.playingDesc !== null && !this.playerOpen && !this.playerMinimized) {
+        Row() {
+          this.buildNowPlayingMiniBar()
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Bottom)
+        .padding({ bottom: 18 })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+      if (this.showDesktopLyrics()) {
+        this.buildDesktopLyrics()
+      }
+      if (this.playerMinimized && this.playingDesc !== null && this.floatFallbackActive) {
+        this.buildFloatingBar()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(BG)
+    .id('kgdPlayerRoot')
+    .focusable(true)
+    .onAreaChange((oldValue: Area, newValue: Area) => {
+      this.onRootResize(this.lengthToNumber(newValue.width), this.lengthToNumber(newValue.height));
+    })
+    .onKeyEvent((event: KeyEvent) => {
+      this.onRootKeyEvent(event);
+    })
+  }
+
+  @Builder
+  buildSidebar() {
+    Column() {
+      Row() {
+        Image($r('app.media.app_icon'))
+          .width(38)
+          .height(38)
+          .borderRadius(11)
+        Column() {
+          Text('KgdPlayer')
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('KaihongOS 影音')
+            .fontSize(11)
+            .fontColor(DIM)
+            .margin({ top: 1 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .margin({ left: 11 })
+      }
+      .width('100%')
+      .padding({ left: 6, top: 6, bottom: 26 })
+
+      ForEach(this.navEntries(), (entry: NavEntry) => {
+        Row() {
+          Text(entry.glyph)
+            .fontSize(15)
+            .fontColor(this.nav === entry.key ? '#FFFFFF' : MUTED)
+            .width(26)
+            .textAlign(TextAlign.Center)
+          Text(entry.label)
+            .fontSize(15)
+            .fontWeight(this.nav === entry.key ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.nav === entry.key ? '#FFFFFF' : MUTED)
+            .margin({ left: 8 })
+          Blank()
+          if (this.nav === entry.key) {
+            Row()
+              .width(4)
+              .height(18)
+              .borderRadius(2)
+              .backgroundColor(CYAN)
+          }
+        }
+        .width('100%')
+        .height(46)
+        .padding({ left: 12, right: 10 })
+        .borderRadius(13)
+        .backgroundColor(this.nav === entry.key ? '#1B2542' : '#00000000')
+        .margin({ bottom: 6 })
+        .onClick(() => {
+          this.goNav(entry.key);
+        })
+      }, (entry: NavEntry) => entry.key)
+
+      Blank()
+
+      Column() {
+        Row() {
+          Row()
+            .width(8)
+            .height(8)
+            .borderRadius(4)
+            .backgroundColor(this.connected ? OK : (this.connectingIds.length > 0 ? GOLD : DIM))
+          Text(this.connected ? '已连接 ' + this.connectedIds.length + ' 个源' :
+            (this.connectingIds.length > 0 ? '连接中…' : '未连接'))
+            .fontSize(11)
+            .fontColor(this.connected ? OK : MUTED)
+            .margin({ left: 7 })
+          Blank()
+        }
+        .width('100%')
+        Text(this.connected ? this.activeSourceName + (this.connectedIds.length > 1 ? ' 等 ' + this.connectedIds.length + ' 个源' : '') :
+          '尚未连接媒体源')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TEXT)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ top: 8 })
+          .width('100%')
+        Text(this.connected ? this.connectedKindSummary() + ' · 同时在线' : '添加 Emby、Navidrome 等')
+          .fontSize(11)
+          .fontColor(DIM)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .margin({ top: 4 })
+          .width('100%')
+      }
+      .width('100%')
+      .padding(14)
+      .borderRadius(16)
+      .backgroundColor('#111A2D')
+      .border({ width: 1, color: LINE })
+      .onClick(() => {
+        this.goNav('sources');
+      })
+
+      Text(shortVersionLabel() + ' · 系统 AVPlayer 解码')
+        .fontSize(10)
+        .fontColor(DIM)
+        .margin({ top: 14, bottom: 2 })
+    }
+    .width(226)
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 22, bottom: 16 })
+    .backgroundColor(SIDEBAR_BG)
+    .border({ width: { right: 1 }, color: '#18223A' })
+  }
+
+  @Builder
+  buildTopBar() {
+    Row() {
+      Column() {
+        Text(this.nav === 'search' ? '搜索' : this.sectionTitle())
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+        Text(this.nav === 'home' ? '同时连接 ' + this.connectedIds.length + ' 个媒体源 · 影视与音乐内容聚合展示' :
+          (this.nav === 'search' ? '搜索全部已连接媒体源中的影片、剧集与音乐' :
+            'KgdPlayer · ' + (this.connected ? this.connectedNames() : '未连接')))
+          .fontSize(11)
+          .fontColor(DIM)
+          .margin({ top: 3 })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: 430 })
+      }
+      .alignItems(HorizontalAlign.Start)
+
+      Blank()
+
+      Row() {
+        Text('⌕')
+          .fontSize(18)
+          .fontColor(DIM)
+          .margin({ left: 12 })
+        TextInput({ placeholder: '搜索全部已连接媒体源…', text: this.searchQuery })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(13)
+          .fontColor(TEXT)
+          .placeholderColor(DIM)
+          .placeholderFont({ size: 13 })
+          .backgroundColor('#00000000')
+          .padding({ left: 6, right: 6 })
+          .onChange((value: string) => {
+            this.searchQuery = value;
+          })
+          .onSubmit((key: EnterKeyType) => {
+            this.submittedQuery = this.searchQuery;
+            this.doSearch();
+          })
+        Text('搜索')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .borderRadius(10)
+          .backgroundColor('#2A3A68')
+          .margin({ right: 6 })
+          .onClick(() => {
+            this.submittedQuery = this.searchQuery;
+            this.doSearch();
+          })
+      }
+      .width(350)
+      .height(42)
+      .borderRadius(14)
+      .backgroundColor('#111A2D')
+      .border({ width: 1, color: LINE })
+
+      Row() {
+        Text('↻')
+          .fontSize(18)
+          .fontColor(MUTED)
+      }
+      .width(42)
+      .height(42)
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(14)
+      .backgroundColor('#111A2D')
+      .border({ width: 1, color: LINE })
+      .margin({ left: 12 })
+      .onClick(() => {
+        this.refreshCurrent();
+      })
+    }
+    .width('100%')
+    .height(76)
+    .padding({ left: 28, right: 28, top: 10 })
+  }
+
+  @Builder
+  buildWelcome() {
+    Column() {
+      Row() {
+        Image($r('app.media.app_icon'))
+          .width(64)
+          .height(64)
+          .borderRadius(18)
+        Column() {
+          Text('欢迎使用 KgdPlayer')
+            .fontSize(30)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+          Text('为 KaihongOS 桌面打造的沉浸式影音播放器')
+            .fontSize(14)
+            .fontColor('#C7D2F0')
+            .margin({ top: 6 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .margin({ left: 18 })
+      }
+      .alignItems(VerticalAlign.Center)
+
+      Text('一个应用，汇聚你的全部影音。同时连接 Emby、Navidrome、Plex、飞牛影视等多个媒体源，首页聚合展示影视库、最近观看与音乐最近添加，电影、剧集、音乐与歌词尽在掌握。')
+        .fontSize(14)
+        .fontColor('#C7D2F0')
+        .lineHeight(23)
+        .margin({ top: 22 })
+        .width('72%')
+
+      Row() {
+        Text('＋  添加媒体源')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .padding({ left: 22, right: 22, top: 12, bottom: 12 })
+          .borderRadius(13)
+          .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+          .onClick(() => {
+            this.openAddSource();
+          })
+        Text('浏览本地媒体')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TEXT)
+          .padding({ left: 22, right: 22, top: 12, bottom: 12 })
+          .borderRadius(13)
+          .backgroundColor('#1A2440')
+          .border({ width: 1, color: LINE })
+          .margin({ left: 14 })
+          .onClick(() => {
+            this.goNav('local');
+          })
+        Text('设置自定义封面 / 歌词 API')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(MUTED)
+          .padding({ left: 18, right: 18, top: 12, bottom: 12 })
+          .borderRadius(13)
+          .backgroundColor('#00000000')
+          .margin({ left: 10 })
+          .onClick(() => {
+            this.goNav('settings');
+          })
+      }
+      .margin({ top: 26 })
+
+      Row() {
+        Column() {
+          Text('多源同时连接')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('Emby 与 Navidrome 等可同时在线，内容按来源聚合')
+            .fontSize(12)
+            .fontColor(MUTED)
+            .margin({ top: 4 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .padding(16)
+        .borderRadius(16)
+        .backgroundColor('#990D1426')
+        Column() {
+          Text('智能转码回退')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('直连解码失败时自动切换 H.264 / AAC 服务端转码')
+            .fontSize(12)
+            .fontColor(MUTED)
+            .margin({ top: 4 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .padding(16)
+        .borderRadius(16)
+        .backgroundColor('#990D1426')
+        .margin({ left: 14 })
+        Column() {
+          Text('悬浮小条与桌面歌词')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('播放界面可缩成可拖动悬浮条并锁定，音乐歌词可置顶显示')
+            .fontSize(12)
+            .fontColor(MUTED)
+            .margin({ top: 4 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .padding(16)
+        .borderRadius(16)
+        .backgroundColor('#990D1426')
+        .margin({ left: 14 })
+      }
+      .width('100%')
+      .margin({ top: 28 })
+    }
+    .width('100%')
+    .padding(38)
+    .borderRadius(28)
+    .alignItems(HorizontalAlign.Start)
+    .linearGradient({ angle: 140, colors: [['#1B2455', 0.0], ['#2B1D55', 0.55], ['#141A30', 1.0]] })
+    .border({ width: 1, color: '#2A3766' })
+    .margin({ top: 8 })
+  }
+
+  @Builder
+  buildFeedLoading() {
+    Column() {
+      Text('◌')
+        .fontSize(34)
+        .fontColor(CYAN)
+      Text(this.connectedIds.length === 0 ? '正在连接媒体服务器…' : '正在加载全部媒体源内容…')
+        .fontSize(15)
+        .fontColor(TEXT)
+        .margin({ top: 12 })
+      Text((this.connectedIds.length > 0 ? '已连接 ' + this.connectedIds.length + ' 个源 · ' : '') +
+        (this.connectingIds.length > 0 ? '正在连接 ' + this.connectingIds.length + ' 个源' : this.connectionText))
+        .fontSize(12)
+        .fontColor(MUTED)
+        .margin({ top: 6 })
+    }
+    .width('100%')
+    .padding(46)
+    .borderRadius(24)
+    .backgroundColor(CARD)
+    .border({ width: 1, color: LINE })
+    .margin({ top: 8 })
+  }
+
+  @Builder
+  buildConnectError() {
+    Column() {
+      Text('无法连接媒体源')
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(TEXT)
+      Text(this.sourceErrorSummary().length > 0 ? this.sourceErrorSummary() :
+        (this.feedError.length > 0 ? this.feedError : '无法连接到媒体服务器，请检查地址、账号与网络'))
+        .fontSize(14)
+        .fontColor(DANGER)
+        .margin({ top: 10 })
+        .lineHeight(22)
+      if (this.sources.length > 0) {
+        Row() {
+          Text('重新连接全部')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+            .borderRadius(12)
+            .backgroundColor('#3A4E92')
+            .onClick(() => {
+              this.reconnectAll();
+            })
+          Text('管理媒体源')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TEXT)
+            .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+            .borderRadius(12)
+            .backgroundColor(CARD_2)
+            .margin({ left: 12 })
+            .onClick(() => {
+              this.goNav('sources');
+            })
+        }
+        .margin({ top: 20 })
+      } else {
+        Text('添加媒体源')
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .padding({ left: 22, right: 22, top: 12, bottom: 12 })
+          .borderRadius(12)
+          .backgroundColor('#3A4E92')
+          .margin({ top: 20 })
+          .onClick(() => {
+            this.openAddSource();
+          })
+      }
+    }
+    .width('100%')
+    .padding(40)
+    .borderRadius(24)
+    .backgroundColor(CARD)
+    .border({ width: 1, color: LINE })
+    .alignItems(HorizontalAlign.Start)
+    .margin({ top: 8 })
+  }
+
+  @Builder
+  buildHomeEmpty(text: string) {
+    Row() {
+      Text('∅')
+        .fontSize(16)
+        .fontColor(DIM)
+      Text(text)
+        .fontSize(13)
+        .fontColor(MUTED)
+        .margin({ left: 10 })
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .padding({ left: 18, right: 18, top: 16, bottom: 16 })
+    .borderRadius(16)
+    .backgroundColor('#0E1527')
+    .border({ width: 1, color: LINE })
+    .margin({ bottom: 26 })
+  }
+
+  @Builder
+  buildHomeWall() {
+    if (this.wallUrl.length > 0) {
+      Stack() {
+        Stack() {
+          RemoteImage({
+            url: this.wallUrl,
+            sourceId: this.wallSourceId,
+            radius: 0,
+            wide: true,
+            fallbackText: ''
+          })
+            .width('100%')
+            .height('100%')
+        }
+        .width('100%')
+        .height('100%')
+        .opacity(0.62)
+
+        Column()
+          .width('100%')
+          .height('100%')
+          .linearGradient({
+            angle: 180,
+            colors: [['#99080B14', 0.0], ['#CC080B14', 0.42], ['#EE080B14', 0.78], ['#FF080B14', 1.0]]
+          })
+      }
+      .width('100%')
+      .height('100%')
+    }
+  }
+
+  // ---- shared home / 影视库 sections (首页与影视库主页共用同一套推荐布局)----
+
+  @Builder
+  buildHeroSection() {
+    if (this.heroItem() !== null) {
+      Stack({ alignContent: Alignment.BottomStart }) {
+        RemoteImage({
+          url: this.heroBackdropUrl(),
+          sourceId: this.heroBackdropSource(),
+          radius: 24,
+          wide: true,
+          posterMode: this.heroPosterOnly(),
+          fallbackText: this.heroTitle()
+        })
+          .width('100%')
+          .height('100%')
+        Column() {
+          Row() {
+            Text('为你推荐')
+              .fontSize(11)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .borderRadius(8)
+              .backgroundColor('#44FFFFFF')
+            Text(this.heroSourceName())
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#E6ECFF')
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+              .borderRadius(8)
+              .backgroundColor('#33000000')
+              .margin({ left: 8 })
+            if (this.recItems.length > 1) {
+              Text((this.heroSafeIndex() + 1) + ' / ' + this.recItems.length)
+                .fontSize(11)
+                .fontColor('#CFE0FF')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(8)
+                .backgroundColor('#22000000')
+                .margin({ left: 8 })
+            }
+          }
+          Text(this.heroMeta())
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFD98A')
+            .margin({ top: 12 })
+            .width('100%')
+          Text(this.heroTitle())
+            .fontSize(34)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 10 })
+            .width(this.heroPosterOnly() ? '54%' : '100%')
+          Text(this.heroOverview())
+            .fontSize(13)
+            .fontColor('#C3CEEA')
+            .lineHeight(21)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 8 })
+            .width(this.heroPosterOnly() ? '54%' : '68%')
+          Row() {
+            Text('▶  ' + this.heroPlayLabel())
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .padding({ left: 22, right: 22, top: 11, bottom: 11 })
+              .borderRadius(12)
+              .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+              .onClick(() => {
+                this.heroOnPlay();
+              })
+            Text('查看详情')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .padding({ left: 20, right: 20, top: 11, bottom: 11 })
+              .borderRadius(12)
+              .backgroundColor('#33FFFFFF')
+              .margin({ left: 12 })
+              .onClick(() => {
+                const h: MediaItem | null = this.heroItem();
+                if (h !== null) { this.openDetail(h); }
+              })
+          }
+          .margin({ top: 16 })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.End)
+        .alignItems(HorizontalAlign.Start)
+        .padding({ left: 30, right: 30, top: 24, bottom: 46 })
+        .linearGradient({
+          angle: 180,
+          colors: [['#00080B14', 0.0], ['#99080B14', 0.4], ['#F5080B14', 1.0]]
+        })
+
+        if (this.recItems.length > 1) {
+          Row() {
+            ForEach(this.recItems, (it: MediaItem, index: number) => {
+              Row()
+                .width(index === this.heroSafeIndex() ? 22 : 8)
+                .height(8)
+                .borderRadius(4)
+                .backgroundColor(index === this.heroSafeIndex() ? '#FFFFFF' : '#66FFFFFF')
+                .margin({ left: 4, right: 4 })
+                .onClick(() => {
+                  this.heroSelect(index);
+                })
+            }, (it: MediaItem, index: number) => it.sourceId + ':' + it.id + ':' + index)
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .margin({ bottom: 16 })
+        }
+      }
+      .width('100%')
+      .aspectRatio(16 / 9)
+      .borderRadius(26)
+      .clip(true)
+      .margin({ top: 6, bottom: 26 })
+    }
+  }
+
+  @Builder
+  buildResumeSection() {
+    Row() {
+      Text('继续观看')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(TEXT)
+      Text(this.videoResumeRow().length + ' 项')
+        .fontSize(12)
+        .fontColor(DIM)
+        .margin({ left: 10 })
+      Blank()
+      Text('最近观看记录')
+        .fontSize(12)
+        .fontColor(MUTED)
+    }
+    .width('100%')
+    .margin({ bottom: 14 })
+    if (this.videoResumeRow().length > 0) {
+      Scroll() {
+        Row() {
+          ForEach(this.videoResumeRow(), (it: MediaItem) => {
+            Column() {
+              ResumeCard({
+                item: it,
+                artUrl: this.backdropFor(it),
+                artSourceId: this.backdropSourceFor(it),
+                cardWidth: 236,
+                progressPct: this.progressPercent(it),
+                infoText: this.resumeInfo(it),
+                onTap: (x: MediaItem) => {
+                  this.onItemFromAnywhere(x);
+                }
+              })
+            }
+            .margin({ right: 16, bottom: 4 })
+          }, (it: MediaItem) => it.sourceId + ':' + it.id + ':' + (it.progress === undefined ? 0 : it.progress))
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .margin({ bottom: 22 })
+    } else {
+      this.buildHomeEmpty('暂无观看记录。播放影片或剧集后，支持记录进度的媒体源会在这里显示续播位置。')
+    }
+  }
+
+  @Builder
+  buildLatestSection() {
+    Row() {
+      Text('最近更新')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(TEXT)
+      Text(this.videoLatestRow().length + ' 项')
+        .fontSize(12)
+        .fontColor(DIM)
+        .margin({ left: 10 })
+      Blank()
+      Text('查看全部  ›')
+        .fontSize(12)
+        .fontColor(MUTED)
+        .onClick(() => {
+          this.goNav('libraries');
+        })
+    }
+    .width('100%')
+    .margin({ bottom: 14 })
+    if (this.videoLatestRow().length > 0) {
+      Scroll() {
+        Row() {
+          ForEach(this.videoLatestRow(), (it: MediaItem) => {
+            Column() {
+              HomePosterCard({
+                item: it,
+                artUrl: this.artUrlFor(it),
+                artSourceId: this.artSourceFor(it),
+                cardWidth: 156,
+                badge: this.posterBadge(it),
+                subText: this.posterSub(it),
+                onTap: (x: MediaItem) => {
+                  this.onItemFromAnywhere(x);
+                }
+              })
+            }
+            .margin({ right: 16, bottom: 4 })
+          }, (it: MediaItem) => it.sourceId + ':' + it.id + ':' + (it.progress === undefined ? 0 : it.progress))
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .margin({ bottom: 22 })
+    } else {
+      this.buildHomeEmpty('暂无最近更新的影视内容。播放或刷新媒体库后会在这里显示。')
+    }
+  }
+
+  @Builder
+  buildShelvesSection() {
+    if (this.homeShelves.length > 0) {
+      ForEach(this.homeShelves, (shelf: HomeShelf) => {
+        Column() {
+          Row() {
+            Text(shelf.library.title)
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TEXT)
+            Text(shelf.items.length + ' 部')
+              .fontSize(12)
+              .fontColor(DIM)
+              .margin({ left: 10 })
+            Blank()
+            Text('查看全部  ›')
+              .fontSize(12)
+              .fontColor(MUTED)
+              .onClick(() => {
+                this.openLibrary(shelf.library);
+              })
+          }
+          .width('100%')
+          .margin({ bottom: 14 })
+          Scroll() {
+            Row() {
+              ForEach(shelf.items, (it: MediaItem) => {
+                Column() {
+                  HomePosterCard({
+                    item: it,
+                    artUrl: this.artUrlFor(it),
+                    artSourceId: this.artSourceFor(it),
+                    cardWidth: 156,
+                    badge: this.posterBadge(it),
+                    subText: this.posterSub(it),
+                    onTap: (x: MediaItem) => {
+                      this.onItemFromAnywhere(x);
+                    }
+                  })
+                }
+                .margin({ right: 16, bottom: 4 })
+              }, (it: MediaItem) => it.sourceId + ':' + it.id)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .margin({ bottom: 10 })
+      }, (shelf: HomeShelf) => (shelf.library.sourceId === undefined ? '' : shelf.library.sourceId) + ':' + shelf.library.id)
+    } else if (this.shelfLoading) {
+      Row() {
+        Text('◌')
+          .fontSize(15)
+          .fontColor(CYAN)
+        Text('正在整理各媒体库的最新内容…')
+          .fontSize(12)
+          .fontColor(MUTED)
+          .margin({ left: 8 })
+      }
+      .width('100%')
+      .margin({ bottom: 18 })
+    }
+  }
+
+  @Builder
+  buildHome() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      this.buildHomeWall()
+      Scroll() {
+        Column() {
+          if (this.sources.length === 0) {
+            this.buildWelcome()
+          } else if (this.connectedIds.length === 0 && (this.connectingIds.length > 0 || this.feedLoading)) {
+            this.buildFeedLoading()
+          } else if (this.connectedIds.length === 0) {
+            this.buildConnectError()
+          } else {
+            if (this.feedError.length > 0) {
+              Row() {
+                Text('!')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(GOLD)
+                  .width(24)
+                  .height(24)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(12)
+                  .backgroundColor('#33FFC46B')
+                Text(this.feedError)
+                  .fontSize(13)
+                  .fontColor(GOLD)
+                  .margin({ left: 10 })
+                  .layoutWeight(1)
+                Text('重试')
+                  .fontSize(13)
+                  .fontColor(TEXT)
+                  .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+                  .borderRadius(9)
+                  .backgroundColor('#2A3558')
+                  .onClick(() => {
+                    this.loadFeed();
+                  })
+              }
+              .width('100%')
+              .padding(12)
+              .borderRadius(14)
+              .backgroundColor('#22FFC46B')
+              .margin({ bottom: 16 })
+            }
+            if (this.connectingIds.length > 0) {
+              Row() {
+                Text('◌')
+                  .fontSize(13)
+                  .fontColor(CYAN)
+                Text('仍有 ' + this.connectingIds.length + ' 个媒体源正在连接，已显示的内容来自已连接源。')
+                  .fontSize(12)
+                  .fontColor(MUTED)
+                  .margin({ left: 8 })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+              .borderRadius(12)
+              .backgroundColor('#101B33')
+              .border({ width: 1, color: LINE })
+              .margin({ bottom: 16 })
+            }
+
+            // ---- 推荐（轮播 Hero + 圆点指示器）----
+            this.buildHeroSection()
+
+            // ---- 继续观看（最近观看记录，所有已连接源聚合）----
+            this.buildResumeSection()
+
+            // ---- 我的媒体（来自全部已连接源的影视库）----
+            Row() {
+              Text('我的媒体')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.videoLibraries().length + ' 个')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ left: 10 })
+              Blank()
+              Text('全部媒体库  ›')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .onClick(() => {
+                  this.goNav('libraries');
+                })
+            }
+            .width('100%')
+            .margin({ bottom: 16 })
+            if (this.videoLibraries().length > 0) {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.videoLibraries(), (lib: LibraryInfo, index: number) => {
+                  Column() {
+                    LibraryCard({
+                      lib: lib,
+                      accent: this.libraryAccent(index),
+                      onTap: (x: LibraryInfo) => {
+                        this.openLibrary(x);
+                      }
+                    })
+                  }
+                  .width('25%')
+                  .padding({ right: 16, bottom: 20 })
+                }, (lib: LibraryInfo, index: number) => (lib.sourceId === undefined ? '' : lib.sourceId) + ':' + lib.id + ':' + index)
+              }
+              .width('100%')
+            } else {
+              this.buildHomeEmpty('已连接的媒体源暂未提供影视库。')
+            }
+
+            // ---- 最近更新（影视，横向海报栏）----
+            this.buildLatestSection()
+
+            // ---- 各影视库推荐栏（电视剧 / 电影 / 动漫 ...）----
+            this.buildShelvesSection()
+
+            // ---- 音乐最近添加（Navidrome / Emby / Plex 聚合）----
+            Row() {
+              Text('音乐最近添加')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+              Text(this.musicLatest().length + ' 项')
+                .fontSize(12)
+                .fontColor(DIM)
+                .margin({ left: 10 })
+              Blank()
+              Text('进入音乐  ›')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .onClick(() => {
+                  this.goNav('music');
+                })
+            }
+            .width('100%')
+            .margin({ bottom: 16 })
+            if (this.musicLatest().length > 0) {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.musicLatest(), (it: MediaItem) => {
+                  Column() {
+                    MediaCard({
+                      item: it,
+                      artUrl: this.artUrlFor(it),
+                      artSourceId: this.artSourceFor(it),
+                      onTap: (x: MediaItem) => {
+                        this.onItemFromAnywhere(x);
+                      }
+                    })
+                    Text(this.sourceNameOf(it.sourceId))
+                      .fontSize(10)
+                      .fontColor(DIM)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .margin({ top: 4 })
+                      .width('100%')
+                  }
+                  .width('20%')
+                  .padding({ right: 16, bottom: 22 })
+                }, (it: MediaItem) => it.sourceId + ':' + it.id)
+              }
+              .width('100%')
+            } else {
+              this.buildHomeEmpty('暂无音乐最近添加。连接 Navidrome，或带音乐库的 Emby / Plex 后，这里会显示最近添加的音乐。')
+            }
+          }
+        }
+        .width('100%')
+        .padding({ left: 28, right: 28, top: 8, bottom: 40 })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height('100%')
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .alignContent(Alignment.TopStart)
+  }

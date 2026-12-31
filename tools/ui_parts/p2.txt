@@ -1,0 +1,1003 @@
+
+  private errText(e: Object): string {
+    const err: Error = e as Error;
+    if (err.message !== undefined && err.message.length > 0) { return err.message; }
+    return '操作失败，请稍后重试';
+  }
+
+  private activeConfig(): SourceConfig | null {
+    return this.sourceById(this.activeSourceId);
+  }
+
+  private sourceById(id: string): SourceConfig | null {
+    for (let i = 0; i < this.sources.length; i++) {
+      if (this.sources[i].id === id) { return this.sources[i]; }
+    }
+    return null;
+  }
+
+  private clientForSource(sourceId: string): MediaClient | null {
+    const c: MediaClient | undefined = this.clients.get(sourceId);
+    return c === undefined ? null : c;
+  }
+
+  private isSourceConnected(id: string): boolean {
+    return this.connectedIds.indexOf(id) >= 0;
+  }
+
+  private isSourceConnecting(id: string): boolean {
+    return this.connectingIds.indexOf(id) >= 0;
+  }
+
+  private sourceNameOf(sourceId: string): string {
+    if (sourceId === 'local') { return '本地媒体'; }
+    const cfg: SourceConfig | null = this.sourceById(sourceId);
+    return cfg === null ? '媒体源' : cfg.name;
+  }
+
+  private sourceKindOf(sourceId: string): string {
+    const cfg: SourceConfig | null = this.sourceById(sourceId);
+    return cfg === null ? SourceKinds.EMBY : cfg.kind;
+  }
+
+  private appendUnique(list: string[], id: string): string[] {
+    const out: string[] = list.slice();
+    if (out.indexOf(id) < 0) { out.push(id); }
+    return out;
+  }
+
+  private withoutId(list: string[], id: string): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] !== id) { out.push(list[i]); }
+    }
+    return out;
+  }
+
+  private setSourceError(id: string, message: string): void {
+    const next: Record<string, string> = {};
+    const keys: string[] = Object.keys(this.sourceErrors);
+    for (let i = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      if (k === id) { continue; }
+      next[k] = this.sourceErrors[k];
+    }
+    if (message.length > 0) {
+      next[id] = message;
+    }
+    this.sourceErrors = next;
+  }
+
+  private sourceErrorText(id: string): string {
+    const v: string | undefined = this.sourceErrors[id];
+    return v === undefined ? '' : v;
+  }
+
+  private sourceErrorSummary(): string {
+    const parts: string[] = [];
+    for (let i = 0; i < this.sources.length; i++) {
+      const err: string = this.sourceErrorText(this.sources[i].id);
+      if (err.length > 0) { parts.push(this.sources[i].name + '：' + err); }
+    }
+    return parts.join('；');
+  }
+
+  private connectedKindSummary(): string {
+    const labels: string[] = [];
+    for (let i = 0; i < this.connectedIds.length; i++) {
+      const cfg: SourceConfig | null = this.sourceById(this.connectedIds[i]);
+      if (cfg === null) { continue; }
+      const label: string = kindLabel(cfg.kind);
+      if (labels.indexOf(label) < 0) { labels.push(label); }
+    }
+    return labels.join(' · ');
+  }
+
+  private connectedNames(): string {
+    const names: string[] = [];
+    for (let i = 0; i < this.connectedIds.length; i++) {
+      const cfg: SourceConfig | null = this.sourceById(this.connectedIds[i]);
+      if (cfg !== null) { names.push(cfg.name); }
+    }
+    return names.join('、');
+  }
+
+  private syncConnectionSummary(): void {
+    const conn: string[] = this.connectedIds;
+    const busy: string[] = this.connectingIds;
+    this.connected = conn.length > 0;
+    if (conn.length === 0) {
+      this.activeSourceId = '';
+      this.activeSourceName = '';
+      this.connectionText = busy.length > 0 ? '连接中…' : '未连接';
+      return;
+    }
+    let primaryId: string = conn[0];
+    if (this.preferredSourceId.length > 0 && conn.indexOf(this.preferredSourceId) >= 0) {
+      primaryId = this.preferredSourceId;
+    }
+    const primary: SourceConfig | null = this.sourceById(primaryId);
+    this.activeSourceId = primaryId;
+    this.activeSourceName = primary === null ? '媒体源' : primary.name;
+    this.connectionText = busy.length > 0 ? '已连接 ' + conn.length + ' 个源 · 连接中…' : '已连接 ' + conn.length + ' 个源';
+  }
+
+  private replaceSource(cfg: SourceConfig): void {
+    const next: SourceConfig[] = [];
+    let found: boolean = false;
+    for (let i = 0; i < this.sources.length; i++) {
+      if (this.sources[i].id === cfg.id) {
+        next.push(cfg);
+        found = true;
+      } else {
+        next.push(this.sources[i]);
+      }
+    }
+    if (!found) { next.push(cfg); }
+    this.sources = next;
+    this.persistSources();
+  }
+
+  private appendItems(target: MediaItem[], items: MediaItem[], cap: number): void {
+    for (let i = 0; i < items.length && target.length < cap; i++) {
+      target.push(items[i]);
+    }
+  }
+
+  private appendLibraries(target: LibraryInfo[], libs: LibraryInfo[], sourceId: string, sourceName: string): void {
+    for (let i = 0; i < libs.length; i++) {
+      const lib: LibraryInfo = libs[i];
+      if (lib.sourceId === undefined || lib.sourceId.length === 0) { lib.sourceId = sourceId; }
+      if (lib.sourceName === undefined || lib.sourceName.length === 0) { lib.sourceName = sourceName; }
+      target.push(lib);
+    }
+  }
+
+  // Connect one source without disconnecting the others. Existing connections stay alive;
+  // the home feed is rebuilt from every connected source after this succeeds.
+  private async connectSource(cfg: SourceConfig, force: boolean, silent: boolean = false,
+    preloaded: MediaClient | null = null): Promise<void> {
+    if (this.isSourceConnecting(cfg.id)) { return; }
+    this.setSourceError(cfg.id, '');
+    this.connectingIds = this.appendUnique(this.connectingIds, cfg.id);
+    this.syncConnectionSummary();
+    let c: MediaClient;
+    let updated: SourceConfig;
+    try {
+      if (preloaded !== null) {
+        c = preloaded;
+      } else {
+        c = createClient(cfg);
+        await c.login(force);
+      }
+      updated = c.source;
+      AppLog.info('Provider', '媒体源连接成功：' + updated.kind + ' · ' + updated.name + ' @ ' + updated.url);
+      this.clients.set(updated.id, c);
+      this.replaceSource(updated);
+      const wasFirst: boolean = this.connectedIds.length === 0;
+      this.connectedIds = this.appendUnique(this.connectedIds, updated.id);
+      if (!silent) {
+        this.preferredSourceId = updated.id;
+        this.store.saveActiveSourceId(updated.id);
+      }
+      this.setSourceError(updated.id, '');
+      this.syncConnectionSummary();
+      if (!silent) { this.toast('已连接：' + updated.name); }
+      if (wasFirst) {
+        this.crumbs = [];
+        this.nav = 'home';
+      }
+    } catch (e) {
+      const message: string = this.errText(e as Object);
+      AppLog.warn('Provider', '媒体源连接失败：' + cfg.kind + ' · ' + cfg.name + ' @ ' + cfg.url + '：' + message);
+      this.setSourceError(cfg.id, message);
+      if (!this.isSourceConnected(cfg.id)) {
+        this.feedError = message;
+      }
+      if (!silent) { this.toast('连接失败：' + message); }
+    } finally {
+      this.connectingIds = this.withoutId(this.connectingIds, cfg.id);
+      this.syncConnectionSummary();
+    }
+    if (this.isSourceConnected(cfg.id)) {
+      await this.loadFeed();
+    }
+  }
+
+  private async connectSequential(list: SourceConfig[]): Promise<void> {
+    for (let i = 0; i < list.length; i++) {
+      await this.connectSource(list[i], false, false);
+    }
+  }
+
+  private reconnectAll(): void {
+    this.connectSequential(this.sources.slice());
+  }
+
+  private emptyFeed(): HomeFeed {
+    const f: HomeFeed = { resume: [], latest: [], libraries: [] };
+    return f;
+  }
+
+  // Aggregate the home feeds of every currently connected source. One failing source
+  // never hides the content of the other sources.
+  private async loadFeed(): Promise<void> {
+    const ids: string[] = this.connectedIds.slice();
+    if (ids.length === 0) {
+      this.feedToken++;
+      this.feed = this.emptyFeed();
+      this.feedError = '';
+      this.feedLoading = false;
+      this.shelfToken++;
+      this.homeShelves = [];
+      this.recItems = [];
+      this.heroIndex = 0;
+      this.wallUrl = '';
+      this.wallSourceId = '';
+      this.wallTitle = '';
+      this.wallIndex = -1;
+      this.wallUrlShown = '';
+      return;
+    }
+    this.feedToken++;
+    const token: number = this.feedToken;
+    this.feedLoading = true;
+    const resume: MediaItem[] = [];
+    const latest: MediaItem[] = [];
+    const libraries: LibraryInfo[] = [];
+    const errors: string[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id: string = ids[i];
+      const c: MediaClient | null = this.clientForSource(id);
+      const cfg: SourceConfig | null = this.sourceById(id);
+      const name: string = cfg === null ? id : cfg.name;
+      if (c === null) { continue; }
+      try {
+        const f: HomeFeed = await c.home();
+        this.appendItems(resume, f.resume, 30);
+        this.appendItems(latest, f.latest, 60);
+        this.appendLibraries(libraries, f.libraries, id, name);
+      } catch (e) {
+        errors.push(name + '：' + this.errText(e as Object));
+        try {
+          const libs: LibraryInfo[] = await c.libraries();
+          this.appendLibraries(libraries, libs, id, name);
+        } catch (e2) {
+          // no libraries from this source either
+        }
+      }
+    }
+    if (token !== this.feedToken) { return; }
+    this.feed = { resume: resume, latest: latest, libraries: libraries };
+    this.feedError = errors.join('；');
+    this.feedLoading = false;
+    AppLog.info('Home', '首页聚合完成：继续观看 ' + resume.length + ' 项，最近更新 ' + latest.length + ' 项，媒体库 ' +
+      libraries.length + ' 个');
+    this.rebuildHomePicks();
+    this.loadHomeShelves();
+  }
+
+  // ------------------------------------------------------------------ home picks / shelves / wall
+
+  private startHomeTimers(): void {
+    this.stopHomeTimers();
+    this.heroTimer = setInterval(() => {
+      const showingHome: boolean = this.nav === 'home' || (this.nav === 'libraries' && this.crumbs.length === 0);
+      if (!showingHome || this.recItems.length < 2) { return; }
+      this.heroIndex = (this.heroIndex + 1) % this.recItems.length;
+    }, HOME_HERO_ROTATE_MS);
+    this.wallTimer = setInterval(() => {
+      this.rotateWall(true);
+    }, HOME_WALL_ROTATE_MS);
+  }
+
+  private stopHomeTimers(): void {
+    if (this.heroTimer >= 0) {
+      clearInterval(this.heroTimer);
+      this.heroTimer = -1;
+    }
+    if (this.wallTimer >= 0) {
+      clearInterval(this.wallTimer);
+      this.wallTimer = -1;
+    }
+  }
+
+  private rebuildHomePicks(): void {
+    const pool: MediaItem[] = homePool(this.homeShelves, this.videoLatest(), this.videoResume());
+    const rec: MediaItem[] = pickHeroItems(pool, HOME_HERO_MAX);
+    this.recItems = rec;
+    if (this.heroIndex >= rec.length) { this.heroIndex = 0; }
+    if (this.wallUrl.length === 0) {
+      this.rotateWall(false);
+    }
+  }
+
+  // First fill or 30-minute rotation of the home background wall: pick a random video item
+  // from any library (shelf / resume / latest pool) and use its backdrop (or poster) as the
+  // full-page background. Never repeats the exact same artwork twice in a row when possible.
+  private rotateWall(force: boolean): void {
+    if (!force && this.wallUrl.length > 0) { return; }
+    const pool: MediaItem[] = homePool(this.homeShelves, this.videoLatest(), this.videoResume());
+    if (pool.length === 0) { return; }
+    const start: number = nextWallIndex(pool.length, this.wallIndex, Math.random());
+    if (start < 0) { return; }
+    let picked: number = -1;
+    for (let off = 0; off < pool.length; off++) {
+      const idx: number = (start + off) % pool.length;
+      const url: string = this.backdropFor(pool[idx]);
+      if (url.length === 0) { continue; }
+      if (this.wallUrlShown.length > 0 && url === this.wallUrlShown && pool.length > 1 && off < pool.length - 1) {
+        continue;
+      }
+      picked = idx;
+      break;
+    }
+    if (picked < 0) {
+      for (let i = 0; i < pool.length; i++) {
+        if (this.backdropFor(pool[i]).length > 0) {
+          picked = i;
+          break;
+        }
+      }
+    }
+    if (picked < 0) { return; }
+    const item: MediaItem = pool[picked];
+    const url: string = this.backdropFor(item);
+    this.wallIndex = picked;
+    this.wallUrl = url;
+    this.wallSourceId = this.backdropSourceFor(item);
+    this.wallTitle = item.title;
+    this.wallUrlShown = url;
+    AppLog.info('Home', '背景墙切换：' + item.title + '（' + this.sourceNameOf(item.sourceId) + '，' +
+      (picked + 1) + '/' + pool.length + '）');
+  }
+
+  // Load a small newest-first preview for each video library (capped), one request per library.
+  private async loadHomeShelves(): Promise<void> {
+    const libs: LibraryInfo[] = this.videoLibraries().slice(0, HOME_SHELF_MAX_LIBS);
+    this.shelfToken++;
+    const token: number = this.shelfToken;
+    if (libs.length === 0) {
+      this.homeShelves = [];
+      this.shelfLoading = false;
+      this.rebuildHomePicks();
+      return;
+    }
+    this.shelfLoading = true;
+    const shelves: HomeShelf[] = [];
+    let total: number = 0;
+    for (let i = 0; i < libs.length; i++) {
+      const lib: LibraryInfo = libs[i];
+      const sid: string = lib.sourceId === undefined ? '' : lib.sourceId;
+      const c: MediaClient | null = this.clientForSource(sid);
+      if (c === null) { continue; }
+      try {
+        const items: MediaItem[] = await c.preview(lib, HOME_SHELF_LIMIT);
+        const row: MediaItem[] = shelfRowItems(items, HOME_SHELF_LIMIT);
+        if (row.length > 0) {
+          const shelf: HomeShelf = { library: lib, items: row };
+          shelves.push(shelf);
+          total += row.length;
+        }
+      } catch (e) {
+        AppLog.warn('Home', '加载「' + lib.title + '」预览失败：' + this.errText(e as Object));
+      }
+    }
+    if (token !== this.shelfToken) { return; }
+    this.homeShelves = shelves;
+    this.shelfLoading = false;
+    this.rebuildHomePicks();
+    AppLog.info('Home', '首页分类推荐：' + shelves.length + ' 个媒体库，' + total + ' 个条目');
+  }
+
+  private refreshCurrent(): void {
+    if (this.nav === 'home') {
+      if (this.connected) { this.loadFeed(); }
+    } else if (this.nav === 'search') {
+      this.doSearch();
+    } else if (this.nav === 'libraries' || this.nav === 'music') {
+      if (this.crumbs.length > 0) {
+        const top: NavCrumb = this.crumbs[this.crumbs.length - 1];
+        if (top.item.id === '__all_songs__') {
+          this.openAllSongs();
+        } else {
+          this.loadItemPage(top.item, top.title, false);
+        }
+      } else {
+        this.loadFeed();
+      }
+    } else if (this.nav === 'sources' && this.connected) {
+      this.loadFeed();
+    }
+  }
+
+  private goNav(target: string): void {
+    if (target === 'home') {
+      this.nav = 'home';
+      this.crumbs = [];
+      if (this.connected && this.feed.libraries.length === 0 && !this.feedLoading) {
+        this.loadFeed();
+      }
+    } else if (target === 'libraries') {
+      this.nav = 'libraries';
+      this.crumbs = [];
+      this.pageItems = [];
+      if (this.connected && this.feed.libraries.length === 0 && !this.feedLoading) {
+        this.loadFeed();
+      }
+    } else if (target === 'music') {
+      this.nav = 'music';
+      this.crumbs = [];
+      this.pageItems = [];
+      if (this.connected && this.feed.libraries.length === 0 && !this.feedLoading) {
+        this.loadFeed();
+      }
+    } else {
+      this.nav = target;
+      this.crumbs = [];
+    }
+  }
+
+  private async loadItemPage(item: MediaItem, title: string, push: boolean): Promise<void> {
+    const c: MediaClient | null = this.clientForSource(item.sourceId);
+    if (c === null) {
+      this.toast('该条目的媒体源尚未连接，请到「媒体源」重新连接');
+      this.pageError = '该条目的媒体源尚未连接或连接已失效。';
+      this.pageItems = [];
+      return;
+    }
+    this.browseToken++;
+    const token: number = this.browseToken;
+    if (push) {
+      this.crumbs = this.crumbs.concat([{ title: title.length > 0 ? title : item.title, item: item }]);
+    }
+    this.pageTitle = title.length > 0 ? title : item.title;
+    this.pageItems = [];
+    this.pageError = '';
+    this.pageLoading = true;
+    this.pageVisible = PAGE_STEP;
+    this.pageIndex = 0;
+    try {
+      const items: MediaItem[] = await c.children(item);
+      if (token === this.browseToken) {
+        this.pageItems = items;
+        this.pageVisible = initialPageVisible(items.length);
+        this.pageIndex = 0;
+        AppLog.info('Browse', '打开「' + this.pageTitle + '」：' + items.length + ' 项');
+        this.fillVisibleArtistCovers(token);
+      }
+    } catch (e) {
+      if (token === this.browseToken) {
+        this.pageError = this.errText(e as Object);
+      }
+    }
+    if (token === this.browseToken) {
+      this.pageLoading = false;
+    }
+  }
+
+  private visiblePageItems(): MediaItem[] {
+    // Music song / artist lists: 20 rows per page, switched with prev/next pager controls.
+    if (this.pageUsesPager()) {
+      return pageSlice(this.pageItems, this.pageIndex, MUSIC_PAGE_SIZE);
+    }
+    return visibleWindow(this.pageItems, this.pageVisible);
+  }
+
+  private morePageItems(): number {
+    if (this.pageUsesPager()) { return 0; }
+    return moreRemaining(this.pageItems.length, this.pageVisible);
+  }
+
+  private loadMorePageItems(): void {
+    if (this.pageVisible >= this.pageItems.length) { return; }
+    this.pageVisible = nextPageVisible(this.pageVisible, this.pageItems.length);
+    AppLog.info('Browse', '分页加载：显示 ' + this.pageVisible + '/' + this.pageItems.length + ' 项');
+  }
+
+  private pagerPageCount(): number {
+    return pageCount(this.pageItems.length, MUSIC_PAGE_SIZE);
+  }
+
+  private pagerSafeIndex(): number {
+    return clampPage(this.pageIndex, this.pageItems.length, MUSIC_PAGE_SIZE);
+  }
+
+  private pagerOffset(): number {
+    return pageOffset(this.pageIndex, this.pageItems.length, MUSIC_PAGE_SIZE);
+  }
+
+  private pagerGo(index: number): void {
+    const next: number = clampPage(index, this.pageItems.length, MUSIC_PAGE_SIZE);
+    if (next === this.pagerSafeIndex()) { return; }
+    this.pageIndex = next;
+    AppLog.info('Music', '翻页：第 ' + (next + 1) + '/' + this.pagerPageCount() + ' 页（' +
+      (next * MUSIC_PAGE_SIZE + 1) + '–' + Math.min((next + 1) * MUSIC_PAGE_SIZE, this.pageItems.length) +
+      ' / ' + this.pageItems.length + '）');
+    this.fillVisibleArtistCovers(this.browseToken);
+  }
+
+  private artistNeedsCover(items: MediaItem[]): boolean {
+    for (let i = 0; i < items.length; i++) {
+      const it: MediaItem = items[i];
+      if (it.kind === Kinds.ARTIST && (it.poster === undefined || it.poster.length === 0)) { return true; }
+    }
+    return false;
+  }
+
+  // Resolve fallback covers only for the artists currently on screen (<= 20 per page), so
+  // servers with hundreds of image-less artists never get a burst of getArtist lookups.
+  private async fillArtistCovers(items: MediaItem[]): Promise<MediaItem[]> {
+    const out: MediaItem[] = items.slice();
+    const seen: string[] = [];
+    for (let i = 0; i < out.length; i++) {
+      const it: MediaItem = out[i];
+      if (it.kind !== Kinds.ARTIST || (it.poster !== undefined && it.poster.length > 0)) { continue; }
+      if (seen.indexOf(it.sourceId) >= 0) { continue; }
+      seen.push(it.sourceId);
+      const c: MediaClient | null = this.clientForSource(it.sourceId);
+      if (c === null) { continue; }
+      const subset: MediaItem[] = [];
+      for (let j = 0; j < out.length; j++) {
+        const x: MediaItem = out[j];
+        if (x.sourceId === it.sourceId && x.kind === Kinds.ARTIST &&
+          (x.poster === undefined || x.poster.length === 0)) {
+          subset.push(x);
+        }
+      }
+      try {
+        const res: MediaItem[] = await c.fillArtistCovers(subset);
+        for (let k = 0; k < res.length && k < subset.length; k++) {
+          for (let j = 0; j < out.length; j++) {
+            if (out[j].sourceId === subset[k].sourceId && out[j].id === subset[k].id) {
+              out[j] = res[k];
+              break;
+            }
+          }
+        }
+      } catch (e) {
+        // Keep the fallback letter when the cover lookup fails.
+      }
+    }
+    return out;
+  }
+
+  private async fillVisibleArtistCovers(token: number): Promise<void> {
+    if (!this.pageIsArtistList()) { return; }
+    const shown: MediaItem[] = this.visiblePageItems();
+    if (!this.artistNeedsCover(shown)) { return; }
+    const pageNo: number = this.pagerSafeIndex() + 1;
+    const filled: MediaItem[] = await this.fillArtistCovers(shown);
+    if (token !== this.browseToken) { return; }
+    let added: number = 0;
+    const next: MediaItem[] = this.pageItems.slice();
+    for (let i = 0; i < filled.length && i < shown.length; i++) {
+      const fit: MediaItem = filled[i];
+      const sit: MediaItem = shown[i];
+      const after: string = fit.poster === undefined ? '' : fit.poster;
+      const before: string = sit.poster === undefined ? '' : sit.poster;
+      if (after.length === 0 || before.length > 0) { continue; }
+      for (let j = 0; j < next.length; j++) {
+        if (next[j].sourceId === fit.sourceId && next[j].id === fit.id) {
+          next[j] = fit;
+          added++;
+          break;
+        }
+      }
+    }
+    if (added > 0) {
+      this.pageItems = next;
+      AppLog.info('Music', '艺人封面补齐：第 ' + pageNo + ' 页 ' + added + ' 项（专辑封面回退）');
+    }
+  }
+
+  private openLibrary(lib: LibraryInfo): void {
+    let sid: string = lib.sourceId === undefined ? '' : lib.sourceId;
+    if (sid.length === 0) { sid = this.activeSourceId; }
+    const item: MediaItem = makeLibraryItem(lib, sid);
+    this.crumbs = [];
+    const musicMode: boolean = this.nav === 'music' || lib.type === 'music';
+    this.nav = musicMode ? 'music' : 'libraries';
+    this.loadItemPage(item, lib.title, true);
+  }
+
+  // "全部歌曲" aggregates every connected source that can enumerate audio tracks.
+  private async openAllSongs(): Promise<void> {
+    const ids: string[] = this.connectedIds.slice();
+    this.nav = 'music';
+    const pseudo: MediaItem = {
+      id: '__all_songs__', sourceId: ids.length > 0 ? ids[0] : '', kind: Kinds.LIBRARY,
+      title: '全部歌曲', subtitle: '聚合全部已连接音乐源', extra: 'music'
+    };
+    this.crumbs = [{ title: '全部歌曲', item: pseudo }];
+    this.pageTitle = '全部歌曲';
+    this.pageItems = [];
+    this.pageError = '';
+    this.pageLoading = true;
+    this.pageVisible = PAGE_STEP;
+    this.pageIndex = 0;
+    this.browseToken++;
+    const token: number = this.browseToken;
+    const out: MediaItem[] = [];
+    const errors: string[] = [];
+    AppLog.info('Music', '全部歌曲：开始从 ' + ids.length + ' 个源加载');
+    for (let i = 0; i < ids.length; i++) {
+      const c: MediaClient | null = this.clientForSource(ids[i]);
+      if (c === null) { continue; }
+      try {
+        const songs: MediaItem[] = await c.allSongs();
+        for (let j = 0; j < songs.length; j++) {
+          if (songs[j].kind === Kinds.SONG) { out.push(songs[j]); }
+        }
+      } catch (e) {
+        errors.push(this.sourceNameOf(ids[i]) + '：' + this.errText(e as Object));
+      }
+    }
+    if (token !== this.browseToken) { return; }
+    this.pageItems = out;
+    this.pageVisible = initialPageVisible(out.length);
+    this.pageIndex = 0;
+    this.pageError = out.length === 0 && errors.length > 0 ? errors.join('；') : '';
+    this.pageLoading = false;
+    AppLog.info('Music', '全部歌曲：共 ' + out.length + ' 首，每页 ' + MUSIC_PAGE_SIZE + ' 首（' +
+      (errors.length > 0 ? errors.length + ' 个源失败' : '全部来源成功') + '）');
+  }
+
+  private onCrumb(index: number): void {
+    if (index < 0 || index >= this.crumbs.length) { return; }
+    const target: NavCrumb = this.crumbs[index];
+    const next: NavCrumb[] = [];
+    for (let i = 0; i <= index; i++) { next.push(this.crumbs[i]); }
+    this.crumbs = next;
+    if (target.item.id === '__all_songs__') {
+      this.openAllSongs();
+      return;
+    }
+    if (index === 0) {
+      this.pageTitle = target.title;
+    }
+    this.loadItemPage(target.item, target.title, false);
+  }
+
+  private onCrumbBack(): void {
+    if (this.crumbs.length > 1) {
+      this.onCrumb(this.crumbs.length - 2);
+    } else {
+      this.crumbs = [];
+      this.pageItems = [];
+    }
+  }
+
+  private onItemTap(item: MediaItem): void {
+    const k: string = item.kind;
+    if (k === Kinds.LIBRARY || k === Kinds.SERIES || k === Kinds.SEASON || k === Kinds.ALBUM || k === Kinds.ARTIST) {
+      const browseNav: string = (k === Kinds.ALBUM || k === Kinds.ARTIST) ? 'music' : this.nav;
+      if (browseNav === 'music') { this.nav = 'music'; } else if (this.nav !== 'libraries') { this.nav = 'libraries'; }
+      this.loadItemPage(item, item.title, true);
+      return;
+    }
+    if (k === Kinds.SONG) {
+      let ctx: MediaItem[] = [item];
+      if (this.nav === 'search' && this.searchResults.length > 0) {
+        ctx = this.searchResults;
+      } else if (this.crumbs.length > 0 && this.pageItems.length > 0) {
+        ctx = this.pageItems;
+      }
+      this.playSongFromItems(item, ctx);
+      return;
+    }
+    if (isPlayableKind(k)) {
+      this.openDetail(item);
+    }
+  }
+
+  private openDetail(item: MediaItem): void {
+    this.detailItem = item;
+    this.detailItems = [];
+    this.detailLoading = false;
+    this.detailOpen = true;
+  }
+
+  private closeDetail(): void {
+    this.detailOpen = false;
+    this.detailItem = null;
+    this.detailItems = [];
+  }
+
+  private async runSearch(q: string, ids: string[], token: number): Promise<void> {
+    const out: MediaItem[] = [];
+    const errors: string[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const c: MediaClient | null = this.clientForSource(ids[i]);
+      if (c === null) { continue; }
+      try {
+        const items: MediaItem[] = await c.search(q);
+        for (let j = 0; j < items.length; j++) { out.push(items[j]); }
+      } catch (e) {
+        errors.push(this.sourceNameOf(ids[i]) + '：' + this.errText(e as Object));
+      }
+    }
+    if (token !== this.searchToken) { return; }
+    const dedup: MediaItem[] = [];
+    for (let i = 0; i < out.length; i++) {
+      let dup: boolean = false;
+      for (let j = 0; j < dedup.length; j++) {
+        if (dedup[j].sourceId === out[i].sourceId && dedup[j].id === out[i].id && dedup[j].kind === out[i].kind) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) { dedup.push(out[i]); }
+    }
+    this.searchResults = dedup;
+    this.searchError = dedup.length === 0 && errors.length > 0 ? errors.join('；') : '';
+    this.searchLoading = false;
+  }
+
+  private doSearch(): void {
+    const q: string = this.submittedQuery.trim();
+    this.searchError = '';
+    if (q.length === 0) { return; }
+    const ids: string[] = this.connectedIds.slice();
+    this.nav = 'search';
+    if (ids.length === 0) {
+      this.searchResults = [];
+      this.searchError = '请先连接媒体源';
+      return;
+    }
+    this.searchToken++;
+    const token: number = this.searchToken;
+    this.searchLoading = true;
+    this.searchResults = [];
+    this.runSearch(q, ids, token);
+  }
+
+  private onItemFromAnywhere(item: MediaItem): void {
+    if (this.nav === 'search' && (item.kind === Kinds.SERIES || item.kind === Kinds.ALBUM || item.kind === Kinds.ARTIST)) {
+      // Drill-down from search results starts a fresh breadcrumb trail.
+      this.browseToken++;
+      this.crumbs = [];
+      this.nav = item.kind === Kinds.ALBUM || item.kind === Kinds.ARTIST ? 'music' : 'libraries';
+      this.loadItemPage(item, item.title, true);
+      return;
+    }
+    this.onItemTap(item);
+  }
+
+  // ------------------------------------------------------------------ local media
+
+  private async addLocalFiles(wantAudio: boolean): Promise<void> {
+    if (this.localBusy) { return; }
+    this.localBusy = true;
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    try {
+      const uris: string[] = await pickLocalFiles(ctx, wantAudio);
+      if (uris.length > 0) {
+        const hint: string = wantAudio ? Kinds.SONG : Kinds.VIDEO;
+        const found: MediaItem[] = await inspectManyLocalFiles(uris, hint);
+        if (wantAudio) {
+          const next: MediaItem[] = this.localAudio.slice();
+          for (let i = 0; i < found.length; i++) {
+            let dup: boolean = false;
+            for (let j = 0; j < next.length; j++) {
+              if (next[j].localUri === found[i].localUri) { dup = true; }
+            }
+            if (!dup) { next.push(found[i]); }
+          }
+          this.localAudio = next;
+          this.store.saveLocalAudio(next);
+          this.localTab = 'audio';
+        } else {
+          const next: MediaItem[] = this.localVideos.slice();
+          for (let i = 0; i < found.length; i++) {
+            let dup: boolean = false;
+            for (let j = 0; j < next.length; j++) {
+              if (next[j].localUri === found[i].localUri) { dup = true; }
+            }
+            if (!dup) { next.push(found[i]); }
+          }
+          this.localVideos = next;
+          this.store.saveLocalVideos(next);
+          this.localTab = 'video';
+        }
+        this.toast('已添加 ' + found.length + ' 个本地文件');
+      }
+    } catch (e) {
+      this.toast('选择文件失败：' + this.errText(e as Object));
+    }
+    this.localBusy = false;
+  }
+
+  private removeLocal(id: string): void {
+    const vids: MediaItem[] = [];
+    for (let i = 0; i < this.localVideos.length; i++) {
+      if (this.localVideos[i].id !== id) { vids.push(this.localVideos[i]); }
+    }
+    this.localVideos = vids;
+    this.store.saveLocalVideos(vids);
+    const auds: MediaItem[] = [];
+    for (let i = 0; i < this.localAudio.length; i++) {
+      if (this.localAudio[i].id !== id) { auds.push(this.localAudio[i]); }
+    }
+    this.localAudio = auds;
+    this.store.saveLocalAudio(auds);
+  }
+
+  // ------------------------------------------------------------------ source form
+
+  private openAddSource(): void {
+    this.formEditingId = '';
+    this.formKind = SourceKinds.EMBY;
+    this.formName = '';
+    this.formUrl = '';
+    this.formUser = '';
+    this.formPass = '';
+    this.formToken = '';
+    this.formError = '';
+    this.formBusy = false;
+    this.formOpen = true;
+  }
+
+  private openEditSource(cfg: SourceConfig): void {
+    this.formEditingId = cfg.id;
+    this.formKind = cfg.kind;
+    this.formName = cfg.name;
+    this.formUrl = cfg.url;
+    this.formUser = cfg.username;
+    this.formPass = cfg.password;
+    this.formToken = cfg.token;
+    this.formError = '';
+    this.formBusy = false;
+    this.formOpen = true;
+  }
+
+  private closeForm(): void {
+    if (this.formBusy) { return; }
+    this.formOpen = false;
+  }
+
+  private formKindInfo(): SourceKindInfo {
+    return kindInfo(this.formKind);
+  }
+
+  private async saveSourceForm(): Promise<void> {
+    if (this.formBusy) { return; }
+    const info: SourceKindInfo = kindInfo(this.formKind);
+    const url: string = this.formKind === SourceKinds.FNOS
+      ? normalizeFnosBaseUrl(this.formUrl) : normalizeBaseUrl(this.formUrl);
+    const user: string = this.formUser.trim();
+    const pass: string = this.formPass;
+    const token: string = this.formToken.trim();
+    this.formError = '';
+    if (url.length === 0) {
+      this.formError = '请填写服务器地址';
+      return;
+    }
+    if (info.authMode === 'token') {
+      if (token.length === 0) {
+        this.formError = '请填写 X-Plex-Token';
+        return;
+      }
+    } else if (this.formKind === SourceKinds.NAVIDROME || this.formKind === SourceKinds.FNOS) {
+      if (user.length === 0 || pass.length === 0) {
+        this.formError = '请填写用户名和密码';
+        return;
+      }
+    } else if (info.authMode === 'password') {
+      if (token.length === 0 && (user.length === 0 || pass.length === 0)) {
+        this.formError = '请填写用户名和密码，或填写 API Key / Token';
+        return;
+      }
+    }
+    let existing: SourceConfig | null = null;
+    for (let i = 0; i < this.sources.length; i++) {
+      if (this.sources[i].id === this.formEditingId) { existing = this.sources[i]; }
+    }
+    const cfg: SourceConfig = {
+      id: existing !== null ? existing.id : 'src-' + Date.now(),
+      kind: this.formKind,
+      name: this.formName.trim().length > 0 ? this.formName.trim() : info.label,
+      url: url,
+      username: user,
+      password: pass,
+      token: token,
+      userId: existing !== null ? existing.userId : '',
+      deviceId: existing !== null && existing.deviceId.length > 0 ? existing.deviceId :
+        'kgdplayer-' + Math.floor(Math.random() * 899999 + 100000),
+      extra: ''
+    };
+    this.formBusy = true;
+    const c: MediaClient = createClient(cfg);
+    try {
+      await c.login(true);
+      const saved: SourceConfig = {
+        id: cfg.id,
+        kind: cfg.kind,
+        name: cfg.name,
+        // Use the URL the client actually logged in with: probing may have added a default
+        // port or switched to a working port (e.g. 5666 -> 8005 / 5667).
+        url: c.source.url.length > 0 ? c.source.url : cfg.url,
+        username: cfg.username,
+        password: cfg.password,
+        token: c.source.token,
+        userId: c.source.userId,
+        deviceId: cfg.deviceId,
+        extra: cfg.extra
+      };
+      this.formBusy = false;
+      this.formOpen = false;
+      await this.connectSource(saved, false, false, c);
+    } catch (e) {
+      this.formError = this.errText(e as Object);
+      this.formBusy = false;
+    }
+  }
+
+  private async deleteSource(id: string): Promise<void> {
+    const next: SourceConfig[] = [];
+    for (let i = 0; i < this.sources.length; i++) {
+      if (this.sources[i].id !== id) { next.push(this.sources[i]); }
+    }
+    this.sources = next;
+    this.persistSources();
+    this.clients.delete(id);
+    this.connectedIds = this.withoutId(this.connectedIds, id);
+    this.connectingIds = this.withoutId(this.connectingIds, id);
+    this.setSourceError(id, '');
+    SourceRegistry.remove(id);
+    if (this.preferredSourceId === id) {
+      this.preferredSourceId = '';
+      this.store.saveActiveSourceId('');
+    }
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d !== null && d.sourceId === id) {
+      this.stopAndClosePlayer();
+    } else {
+      this.pruneQueueForSource(id);
+    }
+    if (this.detailItem !== null && this.detailItem.sourceId === id) {
+      this.closeDetail();
+    }
+    if (this.crumbs.length > 0 && this.crumbs[this.crumbs.length - 1].item.sourceId === id) {
+      this.crumbs = [];
+      this.pageItems = [];
+      this.pageError = '';
+    }
+    this.syncConnectionSummary();
+    if (this.connectedIds.length > 0) {
+      await this.loadFeed();
+    } else {
+      this.feedToken++;
+      this.feed = this.emptyFeed();
+      this.feedError = '';
+      this.feedLoading = false;
+    }
+    this.nav = 'sources';
+    this.toast('已删除媒体源');
+  }
+
+  private askConfirm(type: string, id: string, title: string, body: string): void {
+    this.confirmType = type;
+    this.confirmId = id;
+    this.confirmTitle = title;
+    this.confirmBody = body;
+    this.confirmOpen = true;
+  }
+
+  private closeConfirm(): void {
+    this.confirmOpen = false;
+    this.confirmType = '';
+    this.confirmId = '';
+  }
+
+  private confirmYes(): void {
+    const type: string = this.confirmType;
+    const id: string = this.confirmId;
+    this.closeConfirm();
+    if (type === 'source') {
+      this.deleteSource(id);
+    } else if (type === 'local') {
+      this.removeLocal(id);
+      this.toast('已从列表移除');
+    }
+  }

@@ -1,0 +1,16 @@
+# 本地环境与构建产物
+local.properties
+.DS_Store
+oh_modules/
+.hvigor/
+build/
+entry/build/
+tools/.native_build/
+tests/.build/
+*.log
+
+# 分发产物（走 GitHub Releases）与本地设计素材
+/dist/
+/design/
+/图标/
+/.workbuddy/

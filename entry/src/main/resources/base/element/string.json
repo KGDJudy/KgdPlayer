@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "KgdPlayer 全场景影音播放器"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "KgdPlayer · KaihongOS 桌面影音播放器"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "KgdPlayer"
+    }
+  ]
+}

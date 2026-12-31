@@ -1,0 +1,738 @@
+
+  // ------------------------------------------------------------------ 本地媒体
+
+  private localCount(): number {
+    return this.localTab === 'video' ? this.localVideos.length : this.localAudio.length;
+  }
+
+  private localEmptyTitle(): string {
+    return this.localTab === 'video' ? '还没有本地视频' : '还没有本地音乐';
+  }
+
+  private localEmptyHint(): string {
+    if (this.localTab === 'video') {
+      return '支持选择 MP4、MKV、MOV、AVI、TS、WebM 等常见视频文件。能否播放取决于系统 AVPlayer 对该封装与编码的支持。';
+    }
+    return '支持选择 MP3、FLAC、WAV、AAC、M4A、OGG、OPUS 等常见音频文件，本地音乐将显示歌名、歌手与专辑信息。';
+  }
+
+  @Builder
+  buildLocal() {
+    Column() {
+      Row() {
+        Column() {
+          Text('本地媒体')
+            .fontSize(25)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('无需媒体服务器，直接播放设备上的视频与音乐')
+            .fontSize(12)
+            .fontColor(DIM)
+            .margin({ top: 5 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        Blank()
+        if (this.localBusy) {
+          Text('正在读取文件信息…')
+            .fontSize(12)
+            .fontColor(GOLD)
+            .margin({ right: 14 })
+        }
+        Text('＋ 添加视频')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TEXT)
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .borderRadius(11)
+          .backgroundColor(CARD_2)
+          .border({ width: 1, color: LINE })
+          .onClick(() => {
+            this.addLocalFiles(false);
+          })
+        Text('＋ 添加音乐')
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#FFFFFF')
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .borderRadius(11)
+          .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+          .margin({ left: 10 })
+          .onClick(() => {
+            this.addLocalFiles(true);
+          })
+      }
+      .width('100%')
+      .margin({ bottom: 20 })
+
+      Row() {
+        Text('本地视频  ' + this.localVideos.length)
+          .fontSize(13)
+          .fontWeight(this.localTab === 'video' ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.localTab === 'video' ? '#FFFFFF' : MUTED)
+          .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+          .borderRadius(11)
+          .backgroundColor(this.localTab === 'video' ? '#2C3C72' : CARD)
+          .onClick(() => {
+            this.localTab = 'video';
+          })
+        Text('本地音乐  ' + this.localAudio.length)
+          .fontSize(13)
+          .fontWeight(this.localTab === 'audio' ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.localTab === 'audio' ? '#FFFFFF' : MUTED)
+          .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+          .borderRadius(11)
+          .backgroundColor(this.localTab === 'audio' ? '#2C3C72' : CARD)
+          .margin({ left: 10 })
+          .onClick(() => {
+            this.localTab = 'audio';
+          })
+      }
+      .width('100%')
+      .margin({ bottom: 18 })
+
+      Scroll() {
+        Column() {
+          if (this.localCount() === 0) {
+            Column() {
+              Text(this.localTab === 'video' ? '▶' : '♫')
+                .fontSize(36)
+                .fontColor('#FFFFFF')
+                .width(76)
+                .height(76)
+                .textAlign(TextAlign.Center)
+                .borderRadius(22)
+                .linearGradient({ angle: 140, colors: [['#2B3A78', 0.0], ['#3C256B', 1.0]] })
+              Text(this.localEmptyTitle())
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TEXT)
+                .margin({ top: 18 })
+              Text(this.localEmptyHint())
+                .fontSize(13)
+                .fontColor(MUTED)
+                .lineHeight(21)
+                .margin({ top: 8 })
+                .width('72%')
+              Text(this.localTab === 'video' ? '选择本地视频' : '选择本地音乐')
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .padding({ left: 22, right: 22, top: 11, bottom: 11 })
+                .borderRadius(12)
+                .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+                .margin({ top: 20 })
+                .onClick(() => {
+                  this.addLocalFiles(this.localTab === 'audio');
+                })
+              Text('提示：受系统沙箱限制，应用重启后可能需要重新选择文件。')
+                .fontSize(11)
+                .fontColor(DIM)
+                .margin({ top: 16 })
+            }
+            .width('100%')
+            .padding(40)
+            .borderRadius(22)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: LINE })
+            .alignItems(HorizontalAlign.Center)
+          } else if (this.localTab === 'video') {
+            ForEach(this.localVideos, (it: MediaItem) => {
+              Row() {
+                Stack() {
+                  Text('▶')
+                    .fontSize(20)
+                    .fontColor('#FFFFFF')
+                }
+                .width(62)
+                .height(62)
+                .borderRadius(15)
+                .linearGradient({ angle: 140, colors: [['#2B3A78', 0.0], ['#3C256B', 1.0]] })
+                Column() {
+                  Row() {
+                    Text(it.title)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.isCurrentEntry(it) ? CYAN : TEXT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                    if (this.isCurrentEntry(it) && this.playState === 'playing') {
+                      Text('播放中')
+                        .fontSize(10)
+                        .fontColor(CYAN)
+                        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                        .borderRadius(7)
+                        .backgroundColor('#1F3D55')
+                        .margin({ left: 10 })
+                    }
+                  }
+                  .width('100%')
+                  Text((it.fileName === undefined ? '' : it.fileName) + '  ·  ' +
+                    (it.durationMs === undefined || it.durationMs <= 0 ? '时长未知' : formatTime(it.durationMs)))
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 5 })
+                    .width('100%')
+                  Text(it.tag === undefined ? '' : it.tag)
+                    .fontSize(10)
+                    .fontColor(DIM)
+                    .margin({ top: 4 })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                .margin({ left: 16 })
+                Text('▶ 播放')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor('#354A8C')
+                  .margin({ left: 12 })
+                Text('移除')
+                  .fontSize(13)
+                  .fontColor(MUTED)
+                  .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor(CARD_2)
+                  .margin({ left: 8 })
+                  .onClick(() => {
+                    this.askConfirm('local', it.id, '移除本地文件', '从列表中移除「' + it.title + '」？这不会删除磁盘上的文件。');
+                  })
+              }
+              .width('100%')
+              .padding(13)
+              .borderRadius(16)
+              .backgroundColor(CARD)
+              .border({ width: 1, color: this.isCurrentEntry(it) ? '#35529A' : LINE })
+              .margin({ bottom: 10 })
+              .onClick(() => {
+                this.startPlayback(it, false, false);
+              })
+            }, (it: MediaItem) => it.sourceId + ':' + it.id)
+          } else {
+            ForEach(this.localAudio, (it: MediaItem) => {
+              Row() {
+                Stack() {
+                  Text('♫')
+                    .fontSize(24)
+                    .fontColor('#FFFFFF')
+                }
+                .width(62)
+                .height(62)
+                .borderRadius(15)
+                .linearGradient({ angle: 140, colors: [['#1E3F66', 0.0], ['#3A2468', 1.0]] })
+                Column() {
+                  Row() {
+                    Text(it.title)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.isCurrentEntry(it) ? CYAN : TEXT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                    if (this.isCurrentEntry(it) && this.playState === 'playing') {
+                      Text('播放中')
+                        .fontSize(10)
+                        .fontColor(CYAN)
+                        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                        .borderRadius(7)
+                        .backgroundColor('#1F3D55')
+                        .margin({ left: 10 })
+                    }
+                  }
+                  .width('100%')
+                  Text(it.subtitle === undefined || it.subtitle.length === 0 ? (it.fileName === undefined ? '本地音乐' : it.fileName) : it.subtitle)
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 5 })
+                    .width('100%')
+                  Text((it.fileName === undefined ? '' : it.fileName) + '  ·  ' +
+                    (it.durationMs === undefined || it.durationMs <= 0 ? '时长未知' : formatTime(it.durationMs)))
+                    .fontSize(11)
+                    .fontColor(DIM)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 4 })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                .margin({ left: 16 })
+                Text(this.isCurrentEntry(it) && this.playState === 'playing' ? '❚❚ 暂停' : '▶ 播放')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 18, right: 18, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor('#354A8C')
+                  .margin({ left: 12 })
+                  .onClick(() => {
+                    this.playSongFromItems(it, this.localAudio);
+                  })
+                Text('移除')
+                  .fontSize(13)
+                  .fontColor(MUTED)
+                  .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+                  .borderRadius(10)
+                  .backgroundColor(CARD_2)
+                  .margin({ left: 8 })
+                  .onClick(() => {
+                    this.askConfirm('local', it.id, '移除本地文件', '从列表中移除「' + it.title + '」？这不会删除磁盘上的文件。');
+                  })
+              }
+              .width('100%')
+              .padding(13)
+              .borderRadius(16)
+              .backgroundColor(CARD)
+              .border({ width: 1, color: this.isCurrentEntry(it) ? '#35529A' : LINE })
+              .margin({ bottom: 10 })
+            }, (it: MediaItem) => it.sourceId + ':' + it.id)
+          }
+        }
+        .width('100%')
+      }
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .padding({ left: 28, right: 28, top: 14, bottom: 16 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  // ------------------------------------------------------------------ 媒体源
+
+  private sourceStatusText(cfg: SourceConfig): string {
+    if (this.isSourceConnecting(cfg.id)) { return '连接中…'; }
+    if (this.isSourceConnected(cfg.id)) { return '已连接'; }
+    if (this.sourceErrorText(cfg.id).length > 0) { return '连接失败'; }
+    return '未连接';
+  }
+
+  private sourceStatusColor(cfg: SourceConfig): string {
+    if (this.isSourceConnecting(cfg.id)) { return GOLD; }
+    if (this.isSourceConnected(cfg.id)) { return OK; }
+    if (this.sourceErrorText(cfg.id).length > 0) { return DANGER; }
+    return DIM;
+  }
+
+  private sourceConnectLabel(cfg: SourceConfig): string {
+    if (this.isSourceConnecting(cfg.id)) { return '连接中…'; }
+    if (this.isSourceConnected(cfg.id)) { return '重新连接'; }
+    if (this.sourceErrorText(cfg.id).length > 0) { return '重试连接'; }
+    return '连接';
+  }
+
+  private sourceConnectColor(cfg: SourceConfig): string {
+    if (this.isSourceConnected(cfg.id)) { return '#24345E'; }
+    return '#354A8C';
+  }
+
+  @Builder
+  buildSources() {
+    Scroll() {
+      Column() {
+        Row() {
+          Column() {
+            Text('媒体源')
+              .fontSize(25)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TEXT)
+            Text('同时连接 Emby、Navidrome、Plex、飞牛影视等多个媒体源，已连接的源不会因新增连接而断开')
+              .fontSize(12)
+              .fontColor(DIM)
+              .margin({ top: 5 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          Blank()
+          Text('＋ 添加媒体源')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+            .borderRadius(11)
+            .linearGradient({ angle: 110, colors: [['#5B7CFF', 0.0], ['#A05CFF', 1.0]] })
+            .onClick(() => {
+              this.openAddSource();
+            })
+        }
+        .width('100%')
+        .margin({ bottom: 22 })
+
+        if (this.sources.length > 0) {
+          Column() {
+            Row() {
+              Column() {
+                Text('连接概览')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(CYAN)
+                Text('已连接 ' + this.connectedIds.length + ' / ' + this.sources.length + ' 个媒体源' +
+                  (this.connectingIds.length > 0 ? ' · ' + this.connectingIds.length + ' 个连接中' : ''))
+                  .fontSize(22)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(TEXT)
+                  .margin({ top: 8 })
+                Text(this.connectedIds.length > 0 ? '同时在线：' + this.connectedNames() : '尚未连接任何媒体源')
+                  .fontSize(12)
+                  .fontColor(MUTED)
+                  .margin({ top: 6 })
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+              Text('全部重连')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+                .padding({ left: 16, right: 16, top: 9, bottom: 9 })
+                .borderRadius(10)
+                .backgroundColor('#354A8C')
+                .margin({ left: 14 })
+                .onClick(() => {
+                  this.reconnectAll();
+                })
+            }
+            .width('100%')
+
+            if (this.sourceErrorSummary().length > 0) {
+              Text('部分连接失败：' + this.sourceErrorSummary())
+                .fontSize(12)
+                .fontColor(DANGER)
+                .lineHeight(19)
+                .margin({ top: 12 })
+                .width('100%')
+            } else if (this.connected && this.feed.libraries.length > 0) {
+              Text('首页已聚合 ' + this.feed.libraries.length + ' 个媒体库 · ' +
+                (this.feed.latest.length + this.feed.resume.length) + ' 条内容')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 12 })
+                .width('100%')
+            } else if (this.connected) {
+              Text('正在加载已连接媒体源的内容…')
+                .fontSize(12)
+                .fontColor(MUTED)
+                .margin({ top: 12 })
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(20)
+          .borderRadius(20)
+          .linearGradient({ angle: 135, colors: [['#182449', 0.0], ['#121A2E', 0.7], ['#151428', 1.0]] })
+          .border({ width: 1, color: '#2B3A6B' })
+          .margin({ bottom: 24 })
+        }
+
+        Row() {
+          Text('全部媒体源')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('  ' + this.sources.length + ' 个')
+            .fontSize(12)
+            .fontColor(DIM)
+          Blank()
+        }
+        .width('100%')
+        .margin({ bottom: 12 })
+
+        if (this.sources.length === 0) {
+          Column() {
+            Text('◎')
+              .fontSize(34)
+              .fontColor(MUTED)
+            Text('还没有添加媒体源')
+              .fontSize(17)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TEXT)
+              .margin({ top: 12 })
+            Text('点击右上角「添加媒体源」，选择协议并填写服务器地址与账号即可开始使用。之后添加的媒体源会与已连接的源同时在线。')
+              .fontSize(13)
+              .fontColor(MUTED)
+              .margin({ top: 8 })
+              .lineHeight(21)
+          }
+          .width('100%')
+          .padding(34)
+          .borderRadius(20)
+          .backgroundColor(CARD)
+          .border({ width: 1, color: LINE })
+          .alignItems(HorizontalAlign.Start)
+          .margin({ bottom: 16 })
+        } else {
+          ForEach(this.sources, (cfg: SourceConfig) => {
+            Column() {
+              Row() {
+                Text(kindInfo(cfg.kind).glyph)
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#FFFFFF')
+                  .width(48)
+                  .height(48)
+                  .textAlign(TextAlign.Center)
+                  .borderRadius(14)
+                  .linearGradient({ angle: 140, colors: [[kindInfo(cfg.kind).accent, 0.0], ['#1D2540', 1.0]] })
+                Column() {
+                  Row() {
+                    Text(cfg.name)
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(TEXT)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ maxWidth: 300 })
+                    Row()
+                      .width(8)
+                      .height(8)
+                      .borderRadius(4)
+                      .backgroundColor(this.sourceStatusColor(cfg))
+                      .margin({ left: 10 })
+                    Text(this.sourceStatusText(cfg))
+                      .fontSize(11)
+                      .fontColor(this.sourceStatusColor(cfg))
+                      .margin({ left: 6 })
+                    if (cfg.id === this.activeSourceId && this.isSourceConnected(cfg.id)) {
+                      Text('主源')
+                        .fontSize(10)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(CYAN)
+                        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                        .borderRadius(7)
+                        .backgroundColor('#1C3A55')
+                        .margin({ left: 10 })
+                    }
+                  }
+                  Text(kindLabel(cfg.kind) + ' · ' + cfg.url)
+                    .fontSize(12)
+                    .fontColor(MUTED)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 5 })
+                    .width('100%')
+                  Text((cfg.username.length > 0 ? '账号：' + cfg.username : '未保存账号') + '  ·  ' + kindInfo(cfg.kind).tagline)
+                    .fontSize(11)
+                    .fontColor(DIM)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 4 })
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+                .margin({ left: 14 })
+              }
+              .width('100%')
+
+              if (this.sourceErrorText(cfg.id).length > 0) {
+                Text('错误：' + this.sourceErrorText(cfg.id))
+                  .fontSize(12)
+                  .fontColor(DANGER)
+                  .lineHeight(19)
+                  .margin({ top: 10 })
+                  .width('100%')
+              }
+
+              Row() {
+                Text(this.sourceConnectLabel(cfg))
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                  .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(this.sourceConnectColor(cfg))
+                  .opacity(this.isSourceConnecting(cfg.id) ? 0.6 : 1)
+                  .onClick(() => {
+                    if (!this.isSourceConnecting(cfg.id)) {
+                      this.connectSource(cfg, true);
+                    }
+                  })
+                Text('编辑')
+                  .fontSize(13)
+                  .fontColor(TEXT)
+                  .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor(CARD_2)
+                  .margin({ left: 8 })
+                  .onClick(() => {
+                    this.openEditSource(cfg);
+                  })
+                Blank()
+                Text('删除')
+                  .fontSize(13)
+                  .fontColor(DANGER)
+                  .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                  .borderRadius(10)
+                  .backgroundColor('#2A1B26')
+                  .onClick(() => {
+                    this.askConfirm('source', cfg.id, '删除媒体源', '确定删除「' + cfg.name + '」？删除后仅移除该源的连接与已保存登录信息，其他媒体源保持在线。');
+                  })
+              }
+              .width('100%')
+              .margin({ top: 14 })
+            }
+            .width('100%')
+            .padding(16)
+            .borderRadius(18)
+            .backgroundColor(CARD)
+            .border({ width: 1, color: cfg.id === this.activeSourceId ? '#35529A' : (this.isSourceConnected(cfg.id) ? '#2A4A46' : LINE) })
+            .margin({ bottom: 12 })
+          }, (cfg: SourceConfig) => cfg.id)
+        }
+
+        Column() {
+          Text('支持协议与边界说明')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TEXT)
+          Text('• Emby / Jellyfin / Kinoflow / 极空间影视 / 绿联云影视（仅 Emby 兼容地址）：使用 Emby 协议，支持服务端转码回退。\n• Plex：使用 X-Plex-Token 连接，不支持 plex.tv OAuth 登录。\n• 飞牛影视：使用飞牛影视自有的 /v/api 接口（与飞牛 Web 端、飞牛播放器一致；填 NAS 网页端口 5666 或影视服务端口 8005 均可，自动尝试），支持原画直连 media/range 与网盘直连 play/play。\n• Navidrome：Subsonic API 1.16.1，支持同步歌词与 OpenSubsonic 结构化歌词。\n• 多源同时连接：每个媒体源保持独立会话与连接状态，首页、搜索与「全部歌曲」聚合所有已连接源；单个源失败不会影响其他源。\n• 绿联云影视：9443「媒体库服务」为未公开私有加密协议，本应用不提供原生直连；请使用 Emby 兼容地址、本地挂载或自定义 API。')
+            .fontSize(12)
+            .fontColor(MUTED)
+            .lineHeight(21)
+            .margin({ top: 10 })
+            .width('100%')
+        }
+        .width('100%')
+        .padding(18)
+        .borderRadius(16)
+        .backgroundColor('#0E1527')
+        .border({ width: 1, color: LINE })
+        .alignItems(HorizontalAlign.Start)
+        .margin({ top: 8 })
+      }
+      .width('100%')
+      .padding({ left: 28, right: 28, top: 14, bottom: 40 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  // ------------------------------------------------------------------ 搜索
+
+  @Builder
+  buildSearch() {
+    Scroll() {
+      Column() {
+        Text(this.submittedQuery.length > 0 ? '“' + this.submittedQuery + '” 的搜索结果' : '搜索')
+          .fontSize(25)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TEXT)
+        Text(this.searchLoading ? '正在搜索…' :
+          (this.searchError.length > 0 ? '搜索失败' :
+            (this.submittedQuery.length > 0 ? '在已连接的 ' + this.connectedIds.length + ' 个媒体源中找到 ' + this.searchResults.length + ' 个结果' : '在顶部输入关键词，搜索全部已连接媒体源中的影片、剧集、专辑与歌曲')))
+          .fontSize(12)
+          .fontColor(DIM)
+          .margin({ top: 6, bottom: 20 })
+
+        if (this.submittedQuery.length === 0) {
+          Column() {
+            Text('⌕')
+              .fontSize(42)
+              .fontColor(DIM)
+            Text('输入关键词开始搜索')
+              .fontSize(15)
+              .fontColor(MUTED)
+              .margin({ top: 10 })
+          }
+          .width('100%')
+          .padding(46)
+          .borderRadius(22)
+          .backgroundColor(CARD)
+          .border({ width: 1, color: LINE })
+        } else if (this.searchLoading) {
+          Column() {
+            Text('◌')
+              .fontSize(30)
+              .fontColor(CYAN)
+            Text('正在搜索…')
+              .fontSize(14)
+              .fontColor(MUTED)
+              .margin({ top: 10 })
+          }
+          .width('100%')
+          .padding(44)
+          .borderRadius(20)
+          .backgroundColor(CARD)
+          .border({ width: 1, color: LINE })
+        } else if (this.searchError.length > 0) {
+          Column() {
+            Text(this.searchError)
+              .fontSize(13)
+              .fontColor(DANGER)
+            Text('重试')
+              .fontSize(13)
+              .fontColor('#FFFFFF')
+              .padding({ left: 18, right: 18, top: 8, bottom: 8 })
+              .borderRadius(10)
+              .backgroundColor('#3A4E92')
+              .margin({ top: 14 })
+              .onClick(() => {
+                this.doSearch();
+              })
+          }
+          .width('100%')
+          .padding(34)
+          .borderRadius(20)
+          .backgroundColor(CARD)
+          .border({ width: 1, color: LINE })
+          .alignItems(HorizontalAlign.Start)
+        } else if (this.searchResults.length === 0) {
+          Column() {
+            Text('∅')
+              .fontSize(32)
+              .fontColor(DIM)
+            Text('未找到相关内容')
+              .fontSize(15)
+              .fontColor(MUTED)
+              .margin({ top: 10 })
+            Text('换个关键词试试，或检查已连接的媒体源是否已索引该内容。')
+              .fontSize(12)
+              .fontColor(DIM)
+              .margin({ top: 6 })
+          }
+          .width('100%')
+          .padding(42)
+          .borderRadius(20)
+          .backgroundColor(CARD)
+          .border({ width: 1, color: LINE })
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.searchResults, (it: MediaItem) => {
+              Column() {
+                MediaCard({
+                  item: it,
+                  artUrl: this.artUrlFor(it),
+                  artSourceId: this.artSourceFor(it),
+                  onTap: (x: MediaItem) => {
+                    this.onItemFromAnywhere(x);
+                  }
+                })
+              }
+              .width('20%')
+              .padding({ right: 16, bottom: 22 })
+            }, (it: MediaItem) => it.sourceId + ':' + it.id + ':' + it.kind)
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+      .padding({ left: 28, right: 28, top: 14, bottom: 40 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .layoutWeight(1)
+  }

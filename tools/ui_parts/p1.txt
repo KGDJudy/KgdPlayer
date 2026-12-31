@@ -1,0 +1,653 @@
+// KgdPlayer main page: navigation shell, library / music / local / sources / settings views,
+// detail & add-source overlays, and the video / music playback overlays.
+
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { window, display } from '@kit.ArkUI';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import {
+  MediaItem, LibraryInfo, HomeFeed, SourceConfig, AppSettings, PlaybackDescriptor, PlaybackReport,
+  SourceKindInfo, SOURCE_KIND_LIST, Kinds, Providers, SourceKinds, PlayModes, kindInfo, kindLabel, providerOfKind,
+  createDefaultSettings, normalizeSettings, isPlayableKind, kindBadge, formatTime, formatRuntime,
+  normalizeBaseUrl, normalizeFnosBaseUrl, withQuery, strOf, firstStr, asRecord, objOf, field,
+  playModeLabel, playModeGlyph, nextPlayMode, normalizePlayMode, nextQueueIndex, prevQueueIndex
+} from '../model/Types';
+import { LyricLine, parseLrc, lyricIndexAt, hasSyncedLyrics } from '../core/Lrc';
+import { buildTemplateUrl, stripTrailingSlash } from '../core/TextCodec';
+import { AppStore } from '../core/Store';
+import { MediaClient } from '../core/Provider';
+import { createClient } from '../core/ProviderFactory';
+import { SourceRegistry } from '../core/Registry';
+import { httpFetch, HttpResult } from '../core/Http';
+import { RemoteImage } from '../components/RemoteImage';
+import { MediaCard } from '../components/MediaCard';
+import { LibraryCard } from '../components/LibraryCard';
+import { HomePosterCard } from '../components/HomePosterCard';
+import { ResumeCard } from '../components/ResumeCard';
+import { PlayerEngine, PlayerCallbacks, PlayRequest, TrackInfo, SPEED_STEPS, SURFACE_UNAVAILABLE_CODE } from '../playback/PlayerEngine';
+import { pickLocalFiles, inspectManyLocalFiles } from '../core/LocalMedia';
+import { AppLog } from '../core/Log';
+import { installLogSink, exportLogsToUserFile, LogExportResult } from '../core/LogExport';
+import {
+  APP_VERSION_NAME, APP_VERSION_CODE, RELEASE_NOTES, ReleaseNote, versionLabel, shortVersionLabel
+} from '../model/ReleaseNotes';
+import {
+  FloatBarSnapshot, DesktopLyricSnapshot, VideoMiniSnapshot, PersistedWindowState, FloatCommands, FloatModes,
+  WindowPoint, createDefaultWindowState, createDefaultVideoMiniSnapshot, barModeFor, wantDesktopLyrics,
+  clampFloatOpacity, clampWindowPosition, DEFAULT_FLOAT_OPACITY, FLOAT_OPACITY_MIN, FLOAT_OPACITY_MAX,
+  VIDEO_MINI_WINDOW_W, VIDEO_MINI_WINDOW_H, VIDEO_MINI_MIN_W, VIDEO_MINI_MIN_H, VIDEO_MINI_MAX_W, VIDEO_MINI_MAX_H,
+  VIDEO_MINI_RADIUS, defaultVideoPosition
+} from '../floating/FloatingProtocol';
+import { preflightHlsUrl, HlsPreflightResult } from '../core/HlsPreflight';
+import { isSelfAuthenticatedUrl } from '../playback/PlaybackAttempts';
+import { FloatingHost, FloatHostHooks } from '../floating/FloatingHost';
+import { MainWindowHolder } from '../floating/WindowHolder';
+import {
+  FallbackStages, FallbackTriggers, FallbackActions, FallbackInput, FallbackDecision,
+  decideFallback, buildPlaybackFailureMessage, isDecodeRelatedError, fallbackStageLabel
+} from '../playback/FallbackPolicy';
+import { LocalSoftDecoder, LocalSoftProbe, LocalSoftProvider } from '../playback/LocalSoftDecoder';
+import { nativePlayerAvailable, nativePlayerVersion, nativeLoadError, nativeHwProbe } from '../playback/NativePlayer';
+import {
+  EqBands, EqPreset, EQ_PRESETS, eqPresetIds, eqPresetLabel, eqPresetInfo, eqPresetGains, eqPresetSummary, eqGainText,
+  eqActiveGains, eqIsFlat, clampEqDb, normalizeEqPreset, normalizeEqGains, EQ_MIN_DB, EQ_MAX_DB,
+  EQ_DEFAULT_PRESET, EQ_DEFAULT_CUSTOM
+} from '../core/AudioEq';
+import {
+  VIDEO_QUALITY_IDS, DEFAULT_VIDEO_QUALITY, normalizeVideoQuality, videoQualityLabel, videoQualityDetail,
+  videoQualityInfo, setActiveVideoQuality, VideoQualityInfo, videoQualityMenuIds
+} from '../core/PlaybackQuality';
+import {
+  VIDEO_ASPECT_IDS, DEFAULT_VIDEO_ASPECT, VideoAspects, normalizeVideoAspect, videoAspectLabel,
+  videoAspectShortLabel, videoAspectDetail, videoAspectInfo, nextVideoAspect, VideoAspectInfo
+} from '../core/VideoAspect';
+import {
+  DECODE_MODE_IDS, DEFAULT_DECODE_MODE, normalizeDecodeMode, decodeModeLabel, decodeModeDetail
+} from '../core/DecodeMode';
+import {
+  VideoCacheModes, VIDEO_CACHE_MODE_IDS, DEFAULT_VIDEO_CACHE_MODE, DEFAULT_VIDEO_CACHE_LIMIT_MB,
+  normalizeVideoCacheMode, normalizeVideoCacheLimitMB, videoCacheModeLabel, videoCacheModeDetail,
+  videoCacheLimitLabel, videoCacheUsageLabel, stepVideoCacheLimitMB
+} from '../core/VideoCache';
+import { videoCacheUsedBytes, clearVideoCache } from '../core/VideoCacheStore';
+import { buildPlayInfoLines } from '../core/PlayInfo';
+import {
+  DEFAULT_MUSIC_CACHE_ENABLED, DEFAULT_MUSIC_CACHE_LIMIT_MB, MIN_MUSIC_CACHE_LIMIT_MB, MAX_MUSIC_CACHE_LIMIT_MB,
+  normalizeMusicCacheEnabled, normalizeMusicCacheLimitMB, musicCacheLimitLabel, musicCacheUsageLabel, stepMusicCacheLimitMB
+} from '../core/MusicCache';
+import { musicCacheUsedBytes, clearMusicCache } from '../core/MusicCacheStore';
+import { CastDevice, isCastableUrl } from '../core/LanCast';
+import { discoverCastDevices, castPlay, castControl } from '../core/LanCastClient';
+import {
+  HomeShelf, HOME_WALL_ROTATE_MS, HOME_HERO_ROTATE_MS, HOME_HERO_MAX, HOME_SHELF_MAX_LIBS, HOME_SHELF_LIMIT,
+  HOME_LATEST_ROW_MAX, HOME_RESUME_ROW_MAX, PAGE_STEP, MUSIC_PAGE_SIZE, homePool, pickHeroItems, nextWallIndex, shelfRowItems,
+  visibleWindow, initialPageVisible, nextPageVisible, moreRemaining, ratingText, pageCount, clampPage, pageSlice, pageOffset
+} from '../core/HomeModel';
+
+const BG: string = '#080B14';
+const SIDEBAR_BG: string = '#0B1020';
+const CARD: string = '#121A2C';
+const CARD_2: string = '#1A2440';
+const LINE: string = '#222D48';
+const TEXT: string = '#F2F5FF';
+const MUTED: string = '#8E9AB8';
+const DIM: string = '#5F6B8A';
+const ACCENT: string = '#6C8CFF';
+const ACCENT_2: string = '#9B6CFF';
+const CYAN: string = '#5EE6FF';
+const PINK: string = '#FF6B9A';
+const GOLD: string = '#FFC46B';
+const OK: string = '#4ADE80';
+const DANGER: string = '#FF7A7A';
+const CUSTOM_API_ID: string = '__custom__';
+const FLOAT_BAR_W: number = 640;
+const FLOAT_BAR_H: number = 84;
+const LYRIC_W: number = 620;
+const LYRIC_H: number = 118;
+const EDGE_PAD: number = 8;
+
+interface NavCrumb {
+  title: string;
+  item: MediaItem;
+}
+
+interface NavEntry {
+  key: string;
+  label: string;
+  glyph: string;
+}
+
+const NAV_ENTRIES: NavEntry[] = [
+  { key: 'home', label: '首页', glyph: '⌂' },
+  { key: 'libraries', label: '影视库', glyph: '▦' },
+  { key: 'music', label: '音乐', glyph: '♫' },
+  { key: 'local', label: '本地媒体', glyph: '▶' },
+  { key: 'sources', label: '媒体源', glyph: '◎' },
+  { key: 'settings', label: '设置', glyph: '⚙' }
+];
+
+function makeLibraryItem(lib: LibraryInfo, sourceId: string): MediaItem {
+  const item: MediaItem = {
+    id: lib.id,
+    sourceId: sourceId,
+    kind: Kinds.LIBRARY,
+    title: lib.title,
+    subtitle: lib.itemCount !== undefined && lib.itemCount > 0 ? lib.itemCount + ' 项' : '媒体库',
+    extra: lib.type,
+    poster: '',
+    backdrop: ''
+  };
+  return item;
+}
+
+function normalizeProgress(p: number | undefined): number {
+  if (p === undefined || !(p > 0)) { return 0; }
+  const v: number = p > 1 ? p / 100 : p;
+  if (v > 0.985) { return 0; }
+  return v;
+}
+
+// XComponentController subclass that reports the created surface directly. For a pure
+// SURFACE XComponent the component's onLoad callback is not guaranteed to fire on every
+// system version, whereas onSurfaceCreated() is the documented surface-creation hook.
+// Without this the AVPlayer could wait for a surface forever and video never started.
+class VideoSurfaceController extends XComponentController {
+  handler: ((surfaceId: string) => void) | null = null;
+
+  onSurfaceCreated(surfaceId: string): void {
+    const h: ((surfaceId: string) => void) | null = this.handler;
+    if (h !== null && surfaceId !== undefined && surfaceId.length > 0) {
+      h(surfaceId);
+    }
+  }
+}
+
+// Reports the real availability of the bundled in-app FFmpeg software decoder to the
+// fallback policy (pure logic) for this build. A class is used instead of an object
+// literal because ArkTS object literals cannot carry method members.
+class NativeSoftProvider implements LocalSoftProvider {
+  probe(): LocalSoftProbe {
+    if (nativePlayerAvailable()) {
+      const ok: LocalSoftProbe = {
+        available: true,
+        decoder: '应用内 FFmpeg ' + nativePlayerVersion() + ' 软解',
+        reason: ''
+      };
+      return ok;
+    }
+    const le: string = nativeLoadError();
+    const miss: LocalSoftProbe = {
+      available: false,
+      decoder: '',
+      reason: '应用内 FFmpeg 软解模块不可用' + (le.length > 0 ? '：' + le : '')
+    };
+    return miss;
+  }
+}
+
+@Entry
+@Component
+struct Index {
+  // ------------------------------------------------------------------ persisted state
+  @State settings: AppSettings = createDefaultSettings();
+  @State sources: SourceConfig[] = [];
+  @State activeSourceId: string = '';
+  @State activeSourceName: string = '';
+  @State connectionText: string = '未连接';
+  @State connected: boolean = false;
+  @State connectedIds: string[] = [];
+  @State connectingIds: string[] = [];
+  @State sourceErrors: Record<string, string> = {};
+
+  // ------------------------------------------------------------------ navigation & feed
+  @State nav: string = 'home';
+  @State feed: HomeFeed = { resume: [], latest: [], libraries: [] };
+  @State feedLoading: boolean = false;
+  @State feedError: string = '';
+  @State pageTitle: string = '';
+  @State pageItems: MediaItem[] = [];
+  @State pageLoading: boolean = false;
+  @State pageError: string = '';
+  @State crumbs: NavCrumb[] = [];
+  // How many items of the current browse page are mounted (the rest load in PAGE_STEP batches,
+  // so huge lists such as "全部歌曲" / "全部艺人" never mount hundreds of rows at once).
+  @State pageVisible: number = PAGE_STEP;
+  // Music lists (songs / artists) show MUSIC_PAGE_SIZE rows per page with prev/next paging.
+  @State pageIndex: number = 0;
+
+  // ------------------------------------------------------------------ home recommendations
+  @State recItems: MediaItem[] = [];
+  @State heroIndex: number = 0;
+  @State homeShelves: HomeShelf[] = [];
+  @State shelfLoading: boolean = false;
+  @State wallUrl: string = '';
+  @State wallSourceId: string = '';
+  @State wallTitle: string = '';
+
+  // ------------------------------------------------------------------ search
+  @State searchQuery: string = '';
+  @State submittedQuery: string = '';
+  @State searchResults: MediaItem[] = [];
+  @State searchLoading: boolean = false;
+  @State searchError: string = '';
+
+  // ------------------------------------------------------------------ local media
+  @State localVideos: MediaItem[] = [];
+  @State localAudio: MediaItem[] = [];
+  @State localTab: string = 'video';
+  @State localBusy: boolean = false;
+
+  // ------------------------------------------------------------------ add / edit source form
+  @State formOpen: boolean = false;
+  @State formEditingId: string = '';
+  @State formKind: string = SourceKinds.EMBY;
+  @State formName: string = '';
+  @State formUrl: string = '';
+  @State formUser: string = '';
+  @State formPass: string = '';
+  @State formToken: string = '';
+  @State formBusy: boolean = false;
+  @State formError: string = '';
+
+  // ------------------------------------------------------------------ confirm overlay
+  @State confirmOpen: boolean = false;
+  @State confirmType: string = '';
+  @State confirmId: string = '';
+  @State confirmTitle: string = '';
+  @State confirmBody: string = '';
+
+  // ------------------------------------------------------------------ detail overlay
+  @State detailOpen: boolean = false;
+  @State detailItem: MediaItem | null = null;
+  @State detailItems: MediaItem[] = [];
+  @State detailLoading: boolean = false;
+
+  // ------------------------------------------------------------------ player state
+  @State playerOpen: boolean = false;
+  @State playingItem: MediaItem | null = null;
+  @State playingDesc: PlaybackDescriptor | null = null;
+  @State playState: string = 'idle';
+  @State posMs: number = 0;
+  @State durMs: number = 0;
+  @State buffering: number = 100;
+  @State videoW: number = 0;
+  @State videoH: number = 0;
+  @State playbackError: string = '';
+  @State tracks: TrackInfo[] = [];
+  @State subtitleText: string = '';
+  @State showTrackPanel: boolean = false;
+  @State showPlaylistPanel: boolean = false;
+  @State episodeList: MediaItem[] = [];
+  @State playlistLoading: boolean = false;
+  @State speedRate: number = 1;
+  @State showControls: boolean = true;
+  @State showDebug: boolean = false;
+  @State sliderValue: number = 0;
+  @State sliderDragging: boolean = false;
+  @State nowLyrics: LyricLine[] = [];
+  @State lyricIndex: number = -1;
+  @State lyricsLoading: boolean = false;
+  @State lyricsNote: string = '';
+
+  // ------------------------------------------------------------------ mini video window ("小窗口化")
+  @State miniMode: boolean = false;
+  @State miniTopmost: boolean = true;
+  @State miniX: number = 48;
+  @State miniY: number = 48;
+  @State miniW: number = 480;
+  @State miniH: number = 270;
+  // True while the desktop-level video mini window (TYPE_FLOAT, independent from this window)
+  // is showing the video; the main window is minimized at the same time.
+  @State videoMiniFloat: boolean = false;
+  // True while the video is playing in a non-topmost desktop mini window: the main window
+  // itself is resized to the compact player frame (normal application-window stacking, so
+  // clicking any other window brings it to front like a regular app window).
+  @State desktopMiniNormal: boolean = false;
+  // Fullscreen playback of the main video player (icon button / double click / Enter key).
+  @State videoFullscreen: boolean = false;
+  // Hover tip key of the video player icon buttons (desktop mouse hover shows a Chinese tip).
+  @State hoverKey: string = '';
+
+  // ------------------------------------------------------------------ LAN casting ("视频投放")
+  @State showCastPanel: boolean = false;
+  @State castDevices: CastDevice[] = [];
+  @State castScanning: boolean = false;
+  @State castStatus: string = '';
+  @State castDeviceName: string = '';
+
+  // ------------------------------------------------------------------ music queue
+  @State playQueue: MediaItem[] = [];
+  @State queueIndex: number = -1;
+  @State playMode: string = PlayModes.SEQUENTIAL;
+
+  // ------------------------------------------------------------------ floating player & desktop lyrics
+  @State playerMinimized: boolean = false;
+  @State floatX: number = 0;
+  @State floatY: number = 0;
+  @State floatLocked: boolean = false;
+  @State lyricX: number = 0;
+  @State lyricY: number = 0;
+  @State lyricLocked: boolean = false;
+  @State rootW: number = 1280;
+  @State rootH: number = 860;
+  // True when the system-level TYPE_FLOAT window could not be created, so the in-app
+  // overlay fallback is rendered instead.
+  @State floatFallbackActive: boolean = false;
+  @State lyricFallbackActive: boolean = false;
+
+  // ------------------------------------------------------------------ playback fallback stage & log export
+  @State playStage: string = FallbackStages.DIRECT;
+  @State logExporting: boolean = false;
+  @State logExportStatus: string = '';
+
+  // ------------------------------------------------------------------ settings drafts
+  @State setHdr: boolean = true;
+  @State setAutoFallback: boolean = true;
+  @State setBuffer: number = 20;
+  @State setDebug: boolean = true;
+  @State setDesktopLyrics: boolean = false;
+  @State setFloatOpacity: number = DEFAULT_FLOAT_OPACITY;
+  @State setVideoQuality: string = DEFAULT_VIDEO_QUALITY;
+  @State showQualityPanel: boolean = false;
+  @State setVideoAspect: string = DEFAULT_VIDEO_ASPECT;
+  @State showAspectPanel: boolean = false;
+  @State setDecodeMode: string = DEFAULT_DECODE_MODE;
+  @State setCacheMode: string = DEFAULT_VIDEO_CACHE_MODE;
+  @State setCacheLimit: number = DEFAULT_VIDEO_CACHE_LIMIT_MB;
+  @State videoCacheUsed: number = 0;
+  @State setMusicCacheEnabled: boolean = DEFAULT_MUSIC_CACHE_ENABLED;
+  @State setMusicCacheLimit: number = DEFAULT_MUSIC_CACHE_LIMIT_MB;
+  @State musicCacheUsed: number = 0;
+  @State draftCover: string = '';
+  @State draftLyrics: string = '';
+  @State draftHeader: string = 'X-API-Key';
+  @State draftKey: string = '';
+  // Music EQ drafts (5-band peaking EQ applied by the in-app FFmpeg audio pipeline)
+  @State setEqEnabled: boolean = false;
+  @State setEqPreset: string = EQ_DEFAULT_PRESET;
+  @State setEqCustom: number[] = [0, 0, 0, 0, 0];
+  @State eqCustomEditing: boolean = false;
+
+  // ------------------------------------------------------------------ non-reactive fields
+  private store: AppStore = new AppStore();
+  private clients: Map<string, MediaClient> = new Map<string, MediaClient>();
+  private preferredSourceId: string = '';
+  private engine: PlayerEngine | null = null;
+  private xController: VideoSurfaceController = new VideoSurfaceController();
+  private lyricScroller: Scroller = new Scroller();
+  private serverTried: boolean = false;
+  private localSoftTried: boolean = false;
+  private pendingStart: boolean = false;
+  private startReported: boolean = false;
+  private lastReportAt: number = 0;
+  private hideToken: number = 0;
+  private browseToken: number = 0;
+  private searchToken: number = 0;
+  private feedToken: number = 0;
+  private shelfToken: number = 0;
+  private wallIndex: number = -1;
+  private wallUrlShown: string = '';
+  private heroTimer: number = -1;
+  private wallTimer: number = -1;
+  private layoutInit: boolean = false;
+  private floatDragX: number = 0;
+  private floatDragY: number = 0;
+  private playlistToken: number = 0;
+  private miniDragX: number = 0;
+  private miniDragY: number = 0;
+  private miniResizeW: number = 480;
+  private miniResizeH: number = 270;
+  private videoMiniWanted: boolean = false;
+  private videoMiniNotified: string = '';
+  // Non-topmost desktop mini window (main window resized to the compact player frame).
+  private normalMiniToken: number = 0;
+  private normalRestoreRect: window.Rect | null = null;
+  private normalMiniX: number = 0;
+  private normalMiniY: number = 0;
+  private normalMiniW: number = 0;
+  private normalMiniH: number = 0;
+  private normalDragX: number = 0;
+  private normalDragY: number = 0;
+  private normalResizeW: number = 0;
+  private normalResizeH: number = 0;
+  // Window geometry captured right before entering fullscreen playback so exiting fullscreen
+  // can restore the exact pre-fullscreen size / position: v2.7 implements fullscreen by
+  // resizing the floating main window to the screen (decor / system bars hidden) instead of
+  // the maximize API, because on this desktop resize() / moveWindowTo() are refused while the
+  // window stays in the maximized state after recover() (error 1300002 "window state abnormal").
+  private fullscreenRestoreRect: window.Rect | null = null;
+  private fullscreenRestoreSeq: number = 0;
+  private miniExpandToken: number = 0;
+  // Main window geometry captured before it is minimized (desktop mini window / floating bar)
+  // so restoring can resize it back explicitly when Window.restore() is not supported.
+  private minimizedMainRect: window.Rect | null = null;
+  // Token guarded geometry restoration (resize / moveWindowTo verification loops).
+  private windowRectToken: number = 0;
+  // Emby / Jellyfin server-side transcode: media position (ms) at which the stream returned by
+  // the server starts (PlaybackInfo StartTimeTicks). The stream itself starts at 0, so the UI
+  // position and duration are offset by this value.
+  private transcodeOffsetMs: number = 0;
+  private mainSurfaceId: string = '';
+  private miniSurfaceId: string = '';
+  private miniSurfacePxW: number = 0;
+  private miniSurfacePxH: number = 0;
+  private castDeviceId: string = '';
+  private lyricDragX: number = 0;
+  private lyricDragY: number = 0;
+  private floatPlaced: boolean = false;
+  private lyricPlaced: boolean = false;
+  private floating: FloatingHost = new FloatingHost();
+  private floatHostReady: boolean = false;
+  private windowState: PersistedWindowState = createDefaultWindowState();
+  private surfaceRetryCount: number = 0;
+  private attachedSurfaceId: string = '';
+  private videoSurfacePxW: number = 0;
+  private videoSurfacePxH: number = 0;
+  private floatCmdBusy: boolean = false;
+  private keepAliveOn: boolean = false;
+  private keepAliveBusy: boolean = false;
+  private mainWinHandler: ((event: window.WindowEventType) => void) | null = null;
+  // True after the main window was minimized by the player's "最小化" action so that only
+  // the system floating bar stays visible; cleared when the main window is restored.
+  private mainWindowMinimized: boolean = false;
+  private mainMinToken: number = 0;
+  private syncRunning: boolean = false;
+  private syncAgain: boolean = false;
+  private floatFallbackNotified: string = '';
+  private lyricFallbackNotified: string = '';
+  private appDisappearing: boolean = false;
+  // App cache dir (context.cacheDir), used by the native decoder for disk video cache files.
+  private cacheDir: string = '';
+
+  aboutToAppear(): void {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    installLogSink();
+    this.store.init(ctx);
+    this.cacheDir = ctx.cacheDir === undefined ? '' : ctx.cacheDir;
+    this.settings = this.store.loadSettings();
+    this.sources = this.store.loadSources();
+    this.localVideos = this.store.loadLocal('local_videos');
+    this.localAudio = this.store.loadLocal('local_audio');
+    this.preferredSourceId = this.store.loadActiveSourceId();
+    this.loadSettingsDrafts();
+    // Register the in-app FFmpeg software decoder capability so the fallback chain and the
+    // UI report the real availability of libkgdplayer_native.so for this build.
+    LocalSoftDecoder.register(new NativeSoftProvider());
+    setActiveVideoQuality(this.settings.videoQuality);
+    this.xController.handler = (surfaceId: string): void => {
+      this.onSurfaceReady(surfaceId);
+    };
+    this.playMode = normalizePlayMode(this.settings.playMode);
+    this.applyCustomHeaders();
+    this.windowState = this.store.loadWindowState();
+    this.floatLocked = this.windowState.barLocked;
+    this.lyricLocked = this.windowState.lyricLocked;
+    AppLog.info('UI', 'KgdPlayer ' + APP_VERSION_NAME + '（' + APP_VERSION_CODE + '）启动：已配置 ' + this.sources.length +
+      ' 个媒体源，本机软解 ' + (LocalSoftDecoder.isAvailable() ? '可用（' + LocalSoftDecoder.probe().decoder + '）' :
+        '不可用（' + LocalSoftDecoder.reason() + '）') +
+      '，解码器选择 ' + decodeModeLabel(this.settings.decodeMode) +
+      '，视频缓存 ' + videoCacheModeLabel(this.settings.videoCacheMode) +
+      (this.settings.videoCacheMode === VideoCacheModes.DISK ? '（上限 ' + videoCacheLimitLabel(this.settings.videoCacheLimitMB) + '）' : '') +
+      '，音乐 EQ ' + eqPresetSummary(this.settings.eqEnabled, this.settings.eqPreset, this.settings.eqCustom));
+    this.initFloatingWindows(ctx);
+    const callbacks: PlayerCallbacks = {
+      onStateChange: (state: string) => {
+        this.onEngineState(state);
+      },
+      onProgress: (positionMs: number, durationMs: number, buffer: number) => {
+        this.onEngineProgress(positionMs, durationMs, buffer);
+      },
+      onTracks: (list: TrackInfo[]) => {
+        this.tracks = list;
+      },
+      onVideoSize: (width: number, height: number) => {
+        this.videoW = width;
+        this.videoH = height;
+      },
+      onError: (code: number, message: string) => {
+        this.onEngineError(code, message);
+      }
+    };
+    this.engine = new PlayerEngine(callbacks);
+    this.engine.configure(this.settings.preferHdr, this.settings.bufferSeconds);
+    this.engine.configureEq(this.settings.eqEnabled, this.settings.eqPreset, this.settings.eqCustom);
+    this.engine.configureAspect(this.settings.videoAspect);
+    this.engine.configureDecodeMode(this.settings.decodeMode);
+    this.engine.configureCache(this.settings.videoCacheMode, this.settings.videoCacheLimitMB, this.cacheDir);
+    AppLog.info('Decode', '视频解码策略：' + decodeModeLabel(this.settings.decodeMode) +
+      '（服务端转码 HLS 优先系统 AVPlayer，直连/本地优先 AVCodec 同步+异步多候选与 FFmpeg 软解，失败自动互换）；' +
+      nativeHwProbe() + '；默认画面比例=' + videoAspectLabel(this.settings.videoAspect));
+    if (this.sources.length > 0) {
+      // Start every configured source at once; each connection is independent, so a
+      // failed source never cancels the others. Connected sources stay connected and
+      // their home feeds are aggregated.
+      this.bootstrapSources();
+    } else {
+      this.connectionText = '未连接';
+      this.nav = 'home';
+    }
+    this.startHomeTimers();
+  }
+
+  private bootstrapSources(): void {
+    // Start every saved source at once; each connection is independent, so a slow or
+    // failing server never blocks or disconnects the other sources.
+    const list: SourceConfig[] = this.sources.slice();
+    const jobs: Promise<void>[] = [];
+    for (let i = 0; i < list.length; i++) {
+      jobs.push(this.connectSource(list[i], false, true));
+    }
+    Promise.all(jobs).then(() => {
+      this.syncConnectionSummary();
+    }).catch(() => {
+      this.syncConnectionSummary();
+    });
+  }
+
+  aboutToDisappear(): void {
+    this.appDisappearing = true;
+    this.stopHomeTimers();
+    this.stopPlaybackKeepAlive();
+    this.reportPlayback(true, false, false, false);
+    this.persistWindowState();
+    const mw: window.Window | null = this.mainWindow();
+    const handler: ((event: window.WindowEventType) => void) | null = this.mainWinHandler;
+    if (mw !== null && handler !== null) {
+      try {
+        mw.off('windowEvent', handler);
+      } catch (e) {
+        // ignore
+      }
+    }
+    this.mainWinHandler = null;
+    this.floatHostReady = false;
+    this.floating.dispose();
+    this.xController.handler = null;
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) {
+      e.release();
+    }
+    AppLog.info('UI', 'KgdPlayer 主页面退出');
+  }
+
+  // ------------------------------------------------------------------ helpers
+
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  private applyCustomHeaders(): void {
+    const h: Record<string, string> = {};
+    const name: string = this.settings.customApiHeader.trim();
+    if (name.length > 0 && this.settings.customApiKey.length > 0) {
+      h[name] = this.settings.customApiKey;
+    }
+    SourceRegistry.set(CUSTOM_API_ID, h);
+  }
+
+  private persistSources(): void {
+    this.store.saveSources(this.sources);
+  }
+
+  private templateValues(item: MediaItem): Record<string, string> {
+    const sub: string = item.subtitle === undefined ? '' : item.subtitle;
+    let artist: string = sub;
+    const sep: number = sub.indexOf(' · ');
+    if (sep >= 0) { artist = sub.substring(0, sep); }
+    const values: Record<string, string> = {
+      'title': item.title,
+      'artist': artist,
+      'album': '',
+      'id': item.id
+    };
+    return values;
+  }
+
+  private artUrlFor(item: MediaItem): string {
+    const tpl: string = this.settings.coverTemplate.trim();
+    if (tpl.length > 0) {
+      return buildTemplateUrl(tpl, this.templateValues(item));
+    }
+    return item.poster === undefined ? '' : item.poster;
+  }
+
+  private artSourceFor(item: MediaItem): string {
+    const tpl: string = this.settings.coverTemplate.trim();
+    if (tpl.length > 0) { return CUSTOM_API_ID; }
+    return item.sourceId;
+  }
+
+  private backdropFor(item: MediaItem): string {
+    const b: string = item.backdrop === undefined ? '' : item.backdrop;
+    if (b.length > 0) { return b; }
+    return this.artUrlFor(item);
+  }
+
+  private backdropSourceFor(item: MediaItem): string {
+    const b: string = item.backdrop === undefined ? '' : item.backdrop;
+    if (b.length > 0) { return item.sourceId; }
+    return this.artSourceFor(item);
+  }
+
+  private resumePosition(item: MediaItem): number {
+    const p: number = normalizeProgress(item.progress);
+    const d: number = item.durationMs === undefined ? 0 : item.durationMs;
+    if (p > 0 && d > 0) { return Math.floor(d * p); }
+    return 0;
+  }
+
+  private engineIsAudio(): boolean {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return d !== null && d.isAudio;
+  }
+
+  private playPauseLabel(): string {
+    if (this.playState === 'playing') { return '暂停'; }
+    if (this.playState === 'completed') { return '重播'; }
+    if (this.playState === 'preparing' || this.playState === 'ready') { return '加载中'; }
+    return '播放';
+  }

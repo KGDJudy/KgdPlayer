@@ -1,0 +1,3089 @@
+
+  // ------------------------------------------------------------------ playback
+
+  private localDescriptor(item: MediaItem): PlaybackDescriptor {
+    const isAudio: boolean = item.kind === Kinds.SONG;
+    const desc: PlaybackDescriptor = {
+      sourceId: 'local',
+      itemId: item.id,
+      provider: Providers.LOCAL,
+      title: item.title,
+      subtitle: item.subtitle === undefined ? '' : item.subtitle,
+      url: '',
+      headers: {},
+      isAudio: isAudio,
+      isHls: false,
+      transcoded: false,
+      canTranscode: false,
+      resumable: false,
+      mediaId: item.id,
+      extra: 'local',
+      badge: isAudio ? '本地音频 · 系统解码' : '本地文件 · 系统解码',
+      durationMs: item.durationMs === undefined ? 0 : item.durationMs
+    };
+    return desc;
+  }
+
+  private provisionalDescriptor(item: MediaItem): PlaybackDescriptor {
+    const isAudio: boolean = item.kind === Kinds.SONG;
+    const desc: PlaybackDescriptor = {
+      sourceId: item.sourceId,
+      itemId: item.id,
+      provider: providerOfKind(this.sourceKindOf(item.sourceId)),
+      title: item.title,
+      subtitle: item.subtitle === undefined ? '' : item.subtitle,
+      url: '',
+      headers: {},
+      isAudio: isAudio,
+      isHls: false,
+      transcoded: false,
+      canTranscode: item.transcodable === true && !isAudio,
+      resumable: !isAudio,
+      mediaId: item.id,
+      extra: '',
+      badge: '正在解析播放地址…',
+      durationMs: item.durationMs === undefined ? 0 : item.durationMs
+    };
+    return desc;
+  }
+
+  private activeKind(): string {
+    const cfg: SourceConfig | null = this.activeConfig();
+    return cfg === null ? SourceKinds.EMBY : cfg.kind;
+  }
+
+  // ------------------------------------------------------------------ music queue helpers
+
+  private songsOnly(items: MediaItem[]): MediaItem[] {
+    const out: MediaItem[] = [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === Kinds.SONG) { out.push(items[i]); }
+    }
+    return out;
+  }
+
+  private playSongFromItems(item: MediaItem, items: MediaItem[]): void {
+    const songs: MediaItem[] = this.songsOnly(items);
+    let idx: number = -1;
+    for (let i = 0; i < songs.length; i++) {
+      if (songs[i].id === item.id && songs[i].sourceId === item.sourceId) { idx = i; break; }
+    }
+    if (idx < 0) {
+      songs.unshift(item);
+      idx = 0;
+    }
+    this.playQueue = songs;
+    this.queueIndex = idx;
+    this.startPlayback(item, false, false);
+  }
+
+  private playQueueIndex(index: number): void {
+    if (index < 0 || index >= this.playQueue.length) { return; }
+    const item: MediaItem = this.playQueue[index];
+    this.queueIndex = index;
+    this.startPlayback(item, false, false);
+  }
+
+  private replayCurrentTrack(): void {
+    const e: PlayerEngine | null = this.engine;
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (e === null || d === null) { return; }
+    this.startReported = false;
+    this.lastReportAt = 0;
+    this.posMs = 0;
+    this.sliderValue = 0;
+    e.seek(0);
+    e.resume();
+  }
+
+  // Auto-advance on completion (manual = false) or skip via the next button (manual = true).
+  private advanceTrack(manual: boolean): boolean {
+    const len: number = this.playQueue.length;
+    if (len === 0 || this.queueIndex < 0) { return false; }
+    if (!manual && this.playMode === PlayModes.REPEAT_ONE) {
+      this.replayCurrentTrack();
+      return true;
+    }
+    const next: number = nextQueueIndex(this.playMode, this.queueIndex, len);
+    if (next < 0) {
+      if (manual) { this.toast('已经是最后一首'); }
+      return false;
+    }
+    this.playQueueIndex(next);
+    return true;
+  }
+
+  private previousTrack(): boolean {
+    const len: number = this.playQueue.length;
+    if (len === 0 || this.queueIndex < 0) { return false; }
+    const prev: number = prevQueueIndex(this.playMode, this.queueIndex, len);
+    if (prev < 0) {
+      this.toast('已经是第一首');
+      return false;
+    }
+    this.playQueueIndex(prev);
+    return true;
+  }
+
+  private cyclePlayMode(): void {
+    this.playMode = nextPlayMode(this.playMode);
+    this.pushSettings();
+    this.toast('播放方式：' + playModeLabel(this.playMode));
+  }
+
+  private pruneQueueForSource(sourceId: string): void {
+    if (this.playQueue.length === 0) { return; }
+    const cur: MediaItem | null = this.queueIndex >= 0 && this.queueIndex < this.playQueue.length ?
+      this.playQueue[this.queueIndex] : null;
+    const next: MediaItem[] = [];
+    let curIdx: number = -1;
+    for (let i = 0; i < this.playQueue.length; i++) {
+      if (this.playQueue[i].sourceId === sourceId) { continue; }
+      if (cur !== null && this.playQueue[i].id === cur.id && this.playQueue[i].sourceId === cur.sourceId) {
+        curIdx = next.length;
+      }
+      next.push(this.playQueue[i]);
+    }
+    this.playQueue = next;
+    this.queueIndex = curIdx;
+  }
+
+  // ------------------------------------------------------------------ playback
+
+  // startOverrideMs >= 0 asks for playback to start at that media position (server transcode
+  // re-negotiation on seek / quality change) instead of the saved resume position.
+  private async startPlayback(item: MediaItem, transcode: boolean, fromFallback: boolean,
+    startOverrideMs: number = -1): Promise<void> {
+    const e: PlayerEngine | null = this.engine;
+    if (e === null) { return; }
+    const current: PlaybackDescriptor | null = this.playingDesc;
+    if (current !== null && current.itemId === item.id && current.sourceId === item.sourceId && !fromFallback) {
+      // Tapping the item that is already loaded simply reveals the player (restoring the
+      // main window and hiding the system floating bar when it is minimized).
+      this.expandPlayer();
+      if (this.playState === 'paused') {
+        e.resume();
+      }
+      return;
+    }
+    // Track changes started from the floating bar keep the minimized state.
+    const keepMinimized: boolean = this.playerMinimized && this.playingDesc !== null;
+    const isLocal: boolean = item.sourceId === 'local' || (item.localUri !== undefined && item.localUri.length > 0);
+    let remote: MediaClient | null = null;
+    if (!isLocal) {
+      remote = this.clientForSource(item.sourceId);
+      if (remote === null) {
+        this.toast('该条目的媒体源尚未连接，请先到「媒体源」重新连接');
+        return;
+      }
+    }
+    if (!fromFallback) {
+      if (item.kind === Kinds.SONG) {
+        if (this.videoMiniWanted || this.videoMiniFloat) {
+          this.videoMiniWanted = false;
+          this.videoMiniFloat = false;
+        }
+        if (this.desktopMiniNormal) {
+          this.leaveNormalMiniWindow();
+        }
+        if (this.videoFullscreen) {
+          this.setVideoFullscreen(false);
+        }
+        const qcur: MediaItem | null = this.queueIndex >= 0 && this.queueIndex < this.playQueue.length ?
+          this.playQueue[this.queueIndex] : null;
+        if (qcur === null || qcur.id !== item.id || qcur.sourceId !== item.sourceId) {
+          this.playQueue = [item];
+          this.queueIndex = 0;
+        }
+      } else {
+        this.playQueue = [];
+        this.queueIndex = -1;
+      }
+    }
+    this.pendingStart = true;
+    if (current !== null) {
+      this.reportPlayback(true, false, false, false);
+      try {
+        await e.stop();
+      } catch (err) {
+        // ignore
+      }
+    }
+    if (!fromFallback) {
+      this.serverTried = false;
+      this.localSoftTried = false;
+    }
+    // Stage of the attempt that is about to start: DIRECT (local hard decode / direct stream)
+    // or SERVER (server-side transcode / hardware transcode).
+    this.playStage = isLocal ? FallbackStages.DIRECT : (transcode ? FallbackStages.SERVER : FallbackStages.DIRECT);
+    if (transcode && !isLocal) { this.serverTried = true; }
+    this.startReported = false;
+    this.lastReportAt = 0;
+    this.speedRate = 1;
+    this.tracks = [];
+    this.subtitleText = '';
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showAspectPanel = false;
+    this.showPlaylistPanel = false;
+    this.showCastPanel = false;
+    this.playbackError = '';
+    this.nowLyrics = [];
+    this.lyricIndex = -1;
+    this.lyricsNote = '';
+    this.lyricsLoading = false;
+    this.videoW = 0;
+    this.videoH = 0;
+    this.transcodeOffsetMs = 0;
+    this.buffering = 1;
+    this.playingItem = item;
+    const temp: PlaybackDescriptor = isLocal ? this.localDescriptor(item) : this.provisionalDescriptor(item);
+    this.playingDesc = temp;
+    this.posMs = 0;
+    this.sliderValue = 0;
+    this.durMs = temp.durationMs;
+    this.playState = 'preparing';
+    this.showControls = true;
+    this.playerOpen = true;
+    this.playerMinimized = keepMinimized;
+    this.showQualityPanel = false;
+    this.hideToken++;
+    this.focusPlaybackRoot();
+    this.startPlaybackKeepAlive();
+    this.loadEpisodePlaylist(item);
+    this.pushFloatSnapshots();
+    this.syncFloats();
+    let desc: PlaybackDescriptor = temp;
+    const startHintMs: number = startOverrideMs >= 0 ? startOverrideMs : this.resumePosition(item);
+    if (!isLocal && remote !== null) {
+      try {
+        desc = await remote.playback(item, transcode, startHintMs);
+      } catch (err) {
+        if (this.playingItem !== null && this.playingItem.id === item.id && this.playingItem.sourceId === item.sourceId) {
+          const errMsg: string = this.errText(err as Object);
+          // Resolving the direct stream failed: apply the same three-stage fallback policy
+          // (server transcode / hardware transcode next, local software decode last).
+          const input: FallbackInput = {
+            stage: this.playStage,
+            trigger: FallbackTriggers.RESOLVE_ERROR,
+            errorCode: 0,
+            isAudio: temp.isAudio,
+            isLocal: false,
+            canTranscode: item.transcodable === true && !temp.isAudio,
+            autoFallback: this.settings.autoTranscodeFallback,
+            serverTried: this.serverTried,
+            localSoftTried: this.localSoftTried,
+            localSoftAvailable: LocalSoftDecoder.isAvailable()
+          };
+          const decision: FallbackDecision = decideFallback(input);
+          AppLog.warn('Playback', '获取播放地址失败：' + errMsg + '；' + decision.log);
+          if (decision.action === FallbackActions.RETRY_SERVER) {
+            this.serverTried = true;
+            this.toast(decision.toast);
+            this.startPlayback(item, true, true);
+            return;
+          }
+          this.pendingStart = false;
+          this.playState = 'error';
+          this.playbackError = buildPlaybackFailureMessage(input, 0, '获取播放地址失败：' + errMsg);
+          this.showControls = true;
+          this.syncFloats();
+        }
+        return;
+      }
+      const now: PlaybackDescriptor | null = this.playingDesc;
+      if (this.playingItem === null || this.playingItem.id !== item.id ||
+        this.playingItem.sourceId !== item.sourceId || now === null) {
+        this.pendingStart = false;
+        return;
+      }
+      this.playingDesc = desc;
+    }
+    const resumeMs: number = startOverrideMs >= 0 ? startOverrideMs : this.resumePosition(item);
+    let startPos: number = desc.resumable && !desc.isAudio ? resumeMs : 0;
+    let reqStartPos: number = startPos;
+    this.transcodeOffsetMs = 0;
+    if (desc.transcoded && !desc.isAudio) {
+      const off: number = desc.startOffsetMs === undefined ? 0 : desc.startOffsetMs;
+      if (off > 0) {
+        // Emby / Jellyfin server-side transcode: the server starts the HLS stream at the
+        // requested StartTimeTicks (see EmbyClient.playback) and produces segments from there.
+        // The player must start at 0 of that stream — seeking inside a fresh transcode HLS
+        // blocks on a segment the server has not generated yet (that was the v2.6 "16 s no
+        // frames" failure). UI position = offset + player position.
+        this.transcodeOffsetMs = off;
+        startPos = off;
+        reqStartPos = 0;
+        AppLog.info('Playback', '服务端转码从 ' + off + ' ms 开始：播放器从流起点 0 播放，界面进度叠加偏移');
+      }
+    }
+    if (desc.durationMs > 0) { this.durMs = desc.durationMs; }
+    this.posMs = startPos;
+    this.sliderValue = startPos;
+    // HLS preflight: fetch the m3u8 once with provider headers, validate it and resolve the
+    // first master-playlist variant to an absolute URL with its auth query parameter so
+    // AVPlayer (especially in classic URL mode) receives a directly playable address.
+    let playUrl: string = desc.url;
+    if (desc.isHls && !isLocal) {
+      const pre: HlsPreflightResult = await preflightHlsUrl(desc.url, desc.headers, desc.provider);
+      if (this.playingItem === null || this.playingItem.id !== item.id ||
+        this.playingItem.sourceId !== item.sourceId) {
+        this.pendingStart = false;
+        return;
+      }
+      if (pre.ok && pre.url.length > 0) {
+        playUrl = pre.url;
+      } else if (pre.note.length > 0) {
+        AppLog.warn('Playback', 'HLS 预检未通过（' + pre.note + '），仍使用原始转码地址尝试播放');
+      }
+    }
+    const req: PlayRequest = {
+      url: playUrl,
+      headers: desc.headers,
+      localUri: isLocal ? (item.localUri === undefined ? '' : item.localUri) : '',
+      isAudio: desc.isAudio,
+      isHls: desc.isHls,
+      queryAuth: isSelfAuthenticatedUrl(playUrl),
+      startPositionMs: reqStartPos,
+      itemId: item.id,
+      title: desc.title,
+      subtitle: desc.subtitle,
+      musicCacheEnabled: this.settings.musicCacheEnabled,
+      musicCacheLimitMB: this.settings.musicCacheLimitMB
+    };
+    try {
+      await e.start(req);
+    } catch (err) {
+      this.pendingStart = false;
+      this.onEngineError(0, this.errText(err as Object));
+      return;
+    }
+    if (desc.isAudio) {
+      this.loadLyrics(item, remote);
+    }
+    this.pushFloatSnapshots();
+  }
+
+  private onEngineState(state: string): void {
+    if (state === 'stopped' && this.pendingStart) {
+      // 'stopped' emitted while the previous player is being torn down for a new track:
+      // do not let it flicker the UI / floating windows.
+      return;
+    }
+    if (state === 'preparing') {
+      this.pendingStart = false;
+    }
+    this.playState = state;
+    if (state === 'playing') {
+      if (!this.startReported) {
+        this.startReported = true;
+        this.lastReportAt = Date.now();
+        this.reportPlayback(false, false, false, true);
+      }
+      this.scheduleHideControls();
+    } else if (state === 'paused') {
+      this.showControls = true;
+      if (this.startReported) {
+        this.reportPlayback(false, true, false, false);
+        this.lastReportAt = Date.now();
+      }
+      this.hideToken++;
+    } else if (state === 'completed') {
+      this.showControls = true;
+      this.hideToken++;
+      if (this.startReported) {
+        this.reportPlayback(true, false, true, false);
+        this.startReported = false;
+      }
+      // Music queue: auto-advance according to the selected play mode.
+      if (this.engineIsAudio() && this.playQueue.length > 0) {
+        this.advanceTrack(false);
+      } else if (!this.engineIsAudio() && this.hasNextEpisode()) {
+        // Series / playlist: continue with the next episode automatically.
+        this.playNextEpisode();
+      }
+    } else if (state === 'preparing' || state === 'ready') {
+      this.showControls = true;
+    }
+    this.pushFloatSnapshots();
+    this.syncFloats();
+  }
+
+  private onEngineProgress(positionMs: number, durationMs: number, buffer: number): void {
+    // Server-side transcode streams start at 0 while the UI position includes the offset that
+    // was requested from Emby (StartTimeTicks); keep the full item duration in that case.
+    const off: number = this.transcodeOffsetMs;
+    if (off > 0) {
+      this.posMs = off + positionMs;
+      if (this.durMs <= 0 && durationMs > 0) { this.durMs = off + durationMs; }
+    } else {
+      this.posMs = positionMs;
+      if (durationMs > 0) { this.durMs = durationMs; }
+    }
+    this.buffering = buffer;
+    if (!this.sliderDragging) { this.sliderValue = this.posMs; }
+    if (this.engineIsAudio()) {
+      this.updateLyricIndex(positionMs);
+    } else {
+      const eng: PlayerEngine | null = this.engine;
+      if (eng !== null) {
+        const st: string = eng.getSubtitleText();
+        if (st !== this.subtitleText) { this.subtitleText = st; }
+      }
+    }
+    if (this.playState === 'playing' && Date.now() - this.lastReportAt >= 10000) {
+      this.lastReportAt = Date.now();
+      this.reportPlayback(false, false, false, false);
+    }
+    this.pushFloatSnapshots();
+  }
+
+  private onEngineError(code: number, message: string): void {
+    const desc: PlaybackDescriptor | null = this.playingDesc;
+    const item: MediaItem | null = this.playingItem;
+    if (desc === null || item === null) { return; }
+    if (code === SURFACE_UNAVAILABLE_CODE) {
+      // Missing XComponent surface is not a decode failure: show it directly without
+      // triggering the server-transcode fallback chain.
+      this.playState = 'error';
+      this.showControls = true;
+      this.hideToken++;
+      this.playbackError = message + '\n请点击「重试播放」重新创建视频画面后再试；若仍失败，请查看「解码信息」中的视频画面状态。';
+      AppLog.error('Playback', '视频画面不可用：' + message);
+      this.syncFloats();
+      return;
+    }
+    const isLocal: boolean = desc.provider === Providers.LOCAL || desc.sourceId === 'local' || desc.url.length === 0;
+    const input: FallbackInput = {
+      stage: this.playStage,
+      trigger: FallbackTriggers.ENGINE_ERROR,
+      errorCode: code,
+      isAudio: desc.isAudio,
+      isLocal: isLocal,
+      canTranscode: desc.canTranscode,
+      autoFallback: this.settings.autoTranscodeFallback,
+      serverTried: this.serverTried,
+      localSoftTried: this.localSoftTried,
+      localSoftAvailable: LocalSoftDecoder.isAvailable()
+    };
+    AppLog.error('Playback', '播放失败：stage=' + fallbackStageLabel(this.playStage) + ' code=' + code + ' message=' + message +
+      ' provider=' + desc.provider + ' item=' + desc.itemId + ' audio=' + desc.isAudio + ' transcode=' + desc.transcoded +
+      ' canTranscode=' + desc.canTranscode + ' badge=' + desc.badge +
+      ' attempt=' + (this.engine !== null ? this.engine.getAttemptInfo() : '—') +
+      ' engine=' + (this.engine !== null ? this.engine.getEngineInfo() : '—') +
+      ' nativeTried=' + (this.engine !== null ? this.engine.wasNativeTried() : false) +
+      ' nativeErr=' + (this.engine !== null && this.engine.getNativeError().length > 0 ? this.engine.getNativeError() : '—') +
+      ' surface=' + (this.engine !== null ? this.engine.getSurfaceInfo() : '—'));
+    const decision: FallbackDecision = decideFallback(input);
+    if (decision.action === FallbackActions.RETRY_SERVER) {
+      // Stage 1 (local hard decode / direct) failed -> stage 2 (server transcode / hardware transcode).
+      this.serverTried = true;
+      AppLog.warn('Playback', decision.log);
+      this.toast(decision.toast);
+      this.startPlayback(item, true, true);
+      return;
+    }
+    if (decision.action === FallbackActions.RETRY_LOCAL_SOFT) {
+      // Stage 2 failed / unavailable -> stage 3 (application-local software decoding).
+      this.localSoftTried = true;
+      this.playStage = FallbackStages.LOCAL_SOFT;
+      AppLog.warn('Playback', decision.log);
+      this.toast(decision.toast);
+      this.startLocalSoftFallback(desc, input, code, message);
+      return;
+    }
+    this.playState = 'error';
+    this.showControls = true;
+    this.hideToken++;
+    this.playbackError = buildPlaybackFailureMessage(input, code, message);
+    AppLog.error('Playback', decision.log + '；最终错误：' + this.playbackError);
+    this.syncFloats();
+  }
+
+  // Stage 3 hook: application-local software decoding. Since v1.0.4 the build bundles an
+  // in-app FFmpeg decoder (libkgdplayer_native.so) that PlayerEngine.start() already tries
+  // first for every request; when the fallback chain reaches this stage the native session
+  // has therefore already been attempted and failed, so we report the recorded error
+  // honestly instead of pretending software decoding happened.
+  private startLocalSoftFallback(desc: PlaybackDescriptor, input: FallbackInput, code: number, message: string): void {
+    const probe: LocalSoftProbe = LocalSoftDecoder.probe();
+    const nativeTried: boolean = this.engine !== null && this.engine.wasNativeTried();
+    const nativeErr: string = this.engine !== null ? this.engine.getNativeError() : '';
+    AppLog.warn('Playback', '本机软解阶段：' + (probe.available ? '可用 ' + probe.decoder : '不可用 - ' + probe.reason) +
+      (nativeTried ? '；本次播放已优先尝试应用内软解，结果：' + (nativeErr.length > 0 ? nativeErr : '启动失败') : ''));
+    const finalInput: FallbackInput = {
+      stage: FallbackStages.LOCAL_SOFT,
+      trigger: FallbackTriggers.ENGINE_ERROR,
+      errorCode: code,
+      isAudio: desc.isAudio,
+      isLocal: input.isLocal,
+      canTranscode: desc.canTranscode,
+      autoFallback: input.autoFallback,
+      serverTried: input.serverTried,
+      localSoftTried: true,
+      localSoftAvailable: probe.available
+    };
+    this.playState = 'error';
+    this.showControls = true;
+    this.hideToken++;
+    this.playbackError = buildPlaybackFailureMessage(finalInput, code, message);
+    this.syncFloats();
+  }
+
+  private reportPlayback(stopped: boolean, paused: boolean, completed: boolean, starting: boolean): void {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null || d.provider === Providers.LOCAL || d.sourceId === 'local') { return; }
+    const c: MediaClient | null = this.clientForSource(d.sourceId);
+    if (c === null) { return; }
+    const r: PlaybackReport = {
+      sourceId: d.sourceId,
+      itemId: d.itemId,
+      provider: d.provider,
+      mediaId: d.mediaId,
+      extra: d.extra,
+      positionMs: this.posMs,
+      durationMs: this.durMs > 0 ? this.durMs : d.durationMs,
+      paused: paused,
+      stopped: stopped,
+      completed: completed,
+      transcoded: d.transcoded,
+      start: starting
+    };
+    c.report(r).catch(() => {
+      // Progress reporting is best-effort.
+    });
+  }
+
+  private async loadLyrics(item: MediaItem, c: MediaClient | null): Promise<void> {
+    this.lyricsLoading = true;
+    this.lyricsNote = '';
+    let lines: LyricLine[] = [];
+    let sourceLabel: string = '';
+    const tpl: string = this.settings.lyricsTemplate.trim();
+    if (tpl.length > 0) {
+      try {
+        const url: string = buildTemplateUrl(tpl, this.templateValues(item));
+        const res: HttpResult = await httpFetch(url, {
+          headers: SourceRegistry.get(CUSTOM_API_ID),
+          timeoutMs: 12000
+        });
+        if (res.status >= 200 && res.status < 300 && res.text.length > 0) {
+          const parsed: LyricLine[] = this.parseCustomLyricsText(res.text);
+          if (parsed.length > 0) {
+            lines = parsed;
+            sourceLabel = '自定义歌词 API';
+          }
+        }
+      } catch (e) {
+        // fall back to the provider
+      }
+    }
+    if (lines.length === 0 && c !== null && item.sourceId !== 'local') {
+      try {
+        const providerLines: LyricLine[] = await c.lyrics(item);
+        if (providerLines.length > 0) {
+          lines = providerLines;
+          sourceLabel = '服务端歌词';
+        }
+      } catch (e) {
+        // no lyrics available
+      }
+    }
+    if (this.playingItem === null || this.playingItem.id !== item.id || this.playingItem.sourceId !== item.sourceId) { return; }
+    this.nowLyrics = lines;
+    this.lyricsLoading = false;
+    this.lyricsNote = sourceLabel.length > 0 ? sourceLabel : '暂无歌词（可在设置中配置自定义歌词 API）';
+    this.lyricIndex = -1;
+    this.updateLyricIndex(this.posMs);
+    AppLog.info('Playback', '歌词加载完成：' + lines.length + ' 行，来源 ' + (sourceLabel.length > 0 ? sourceLabel : '无'));
+    this.pushFloatSnapshots();
+  }
+
+  private parseCustomLyricsText(text: string): LyricLine[] {
+    let raw: string = text;
+    const trimmed: string = text.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const json: Record<string, Object> | null = asRecord(JSON.parse(trimmed) as Object);
+        if (json !== null) {
+          const keys: string[] = ['lrc', 'lyrics', 'lyric', 'data', 'content'];
+          for (let i = 0; i < keys.length; i++) {
+            const v: string = strOf(json, keys[i], '');
+            if (v.length > 0) {
+              raw = v;
+              break;
+            }
+          }
+        }
+      } catch (e) {
+        // raw LRC text or a JSON array of lines: parseLrc handles plain text too
+      }
+    }
+    return parseLrc(raw).lines;
+  }
+
+  private updateLyricIndex(positionMs: number): void {
+    if (this.nowLyrics.length === 0) {
+      this.lyricIndex = -1;
+      return;
+    }
+    let idx: number = -1;
+    if (hasSyncedLyrics(this.nowLyrics)) {
+      idx = lyricIndexAt(this.nowLyrics, positionMs);
+    }
+    if (idx !== this.lyricIndex) {
+      this.lyricIndex = idx;
+      if (idx >= 0) {
+        try {
+          this.lyricScroller.scrollToIndex(idx, true, ScrollAlign.CENTER);
+        } catch (e) {
+          // ignore scroll failures
+        }
+      }
+    }
+  }
+
+  private scheduleHideControls(): void {
+    if (this.engineIsAudio() || !this.playerOpen || this.playerMinimized) { return; }
+    this.hideToken++;
+    const token: number = this.hideToken;
+    setTimeout(() => {
+      if (token === this.hideToken && this.playState === 'playing' && !this.showTrackPanel && !this.showDebug &&
+        !this.showAspectPanel && !this.showQualityPanel && !this.sliderDragging && !this.playerMinimized) {
+        this.showControls = false;
+      }
+    }, 3500);
+  }
+
+  private tapVideo(): void {
+    if (this.engineIsAudio()) {
+      this.showControls = true;
+      return;
+    }
+    if (this.showTrackPanel || this.showDebug || this.showAspectPanel || this.showQualityPanel ||
+      this.showPlaylistPanel || this.showCastPanel) {
+      // Tapping the video area (outside a translucent panel) closes the open panel only.
+      this.showTrackPanel = false;
+      this.showDebug = false;
+      this.showAspectPanel = false;
+      this.showQualityPanel = false;
+      this.showPlaylistPanel = false;
+      this.showCastPanel = false;
+      this.showControls = true;
+      this.scheduleHideControls();
+      return;
+    }
+    if (this.showControls) {
+      if (this.playState === 'playing' && !this.showTrackPanel && !this.showDebug && !this.showAspectPanel &&
+        !this.showQualityPanel) {
+        this.showControls = false;
+        this.hideToken++;
+      }
+    } else {
+      this.showControls = true;
+      this.scheduleHideControls();
+    }
+  }
+
+  private togglePlay(): void {
+    const e: PlayerEngine | null = this.engine;
+    if (e === null) { return; }
+    if (this.playState === 'playing') {
+      e.pause();
+      this.showControls = true;
+      this.hideToken++;
+    } else if (this.playState === 'preparing' || this.playState === 'ready') {
+      return;
+    } else if (this.playState === 'completed') {
+      this.startReported = false;
+      this.seekPlaybackTo(0);
+      const e2: PlayerEngine | null = this.engine;
+      if (e2 !== null && !this.isTranscodeRestartSeek()) { e2.resume(); }
+    } else {
+      e.resume();
+    }
+    this.scheduleHideControls();
+  }
+
+  // Emby / Jellyfin server-side transcode: seeking inside the running transcode HLS is not
+  // possible (the server produces segments sequentially from the requested StartTimeTicks),
+  // so a seek asks for a new transcode starting at the target position instead.
+  private isTranscodeRestartSeek(): boolean {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return d !== null && d.transcoded && !d.isAudio && d.provider === Providers.EMBY &&
+      this.playingItem !== null;
+  }
+
+  private seekPlaybackTo(targetMs: number): void {
+    let target: number = targetMs;
+    if (target < 0) { target = 0; }
+    if (this.durMs > 0 && target > this.durMs) { target = this.durMs; }
+    this.posMs = target;
+    this.sliderValue = target;
+    this.lastReportAt = 0;
+    this.showControls = true;
+    this.scheduleHideControls();
+    if (this.isTranscodeRestartSeek()) {
+      const item: MediaItem | null = this.playingItem;
+      if (item === null) { return; }
+      AppLog.info('Playback', '服务端转码定位：从 ' + Math.round(target) + ' ms 重新请求服务端转码');
+      this.startPlayback(item, true, true, target);
+      return;
+    }
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) { e.seek(target); }
+  }
+
+  private seekRelative(deltaMs: number): void {
+    let target: number = this.posMs + deltaMs;
+    if (target < 0) { target = 0; }
+    if (this.durMs > 0 && target > this.durMs) { target = this.durMs; }
+    this.seekPlaybackTo(target);
+  }
+
+  private onSeekSlider(value: number, mode: SliderChangeMode): void {
+    if (mode === SliderChangeMode.Begin) {
+      this.sliderDragging = true;
+      this.sliderValue = value;
+      this.hideToken++;
+    } else if (mode === SliderChangeMode.Moving) {
+      this.sliderValue = value;
+    } else {
+      this.sliderDragging = false;
+      this.sliderValue = value;
+      this.seekPlaybackTo(value);
+    }
+  }
+
+  private cycleSpeed(): void {
+    let idx: number = 0;
+    for (let i = 0; i < SPEED_STEPS.length; i++) {
+      if (SPEED_STEPS[i] === this.speedRate) { idx = i; }
+    }
+    const next: number = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
+    this.speedRate = next;
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) { e.setSpeed(next); }
+    this.showControls = true;
+    this.scheduleHideControls();
+  }
+
+  private toggleTrackPanel(): void {
+    this.showTrackPanel = !this.showTrackPanel;
+    if (this.showTrackPanel) {
+      this.showDebug = false;
+      this.showAspectPanel = false;
+      this.showQualityPanel = false;
+      this.showPlaylistPanel = false;
+      this.showCastPanel = false;
+      this.hideToken++;
+      this.showControls = true;
+    } else {
+      this.scheduleHideControls();
+    }
+  }
+
+  private toggleDebugPanel(): void {
+    this.showDebug = !this.showDebug;
+    if (this.showDebug) {
+      this.showTrackPanel = false;
+      this.showAspectPanel = false;
+      this.showQualityPanel = false;
+      this.showPlaylistPanel = false;
+      this.showCastPanel = false;
+      this.hideToken++;
+      this.showControls = true;
+    } else {
+      this.scheduleHideControls();
+    }
+  }
+
+  private togglePlaylistPanel(): void {
+    this.showPlaylistPanel = !this.showPlaylistPanel;
+    if (this.showPlaylistPanel) {
+      this.showTrackPanel = false;
+      this.showDebug = false;
+      this.showAspectPanel = false;
+      this.showQualityPanel = false;
+      this.showCastPanel = false;
+      this.hideToken++;
+      this.showControls = true;
+    } else {
+      this.scheduleHideControls();
+    }
+  }
+
+  // ---- playlist / previous & next episode ----
+
+  private async loadEpisodePlaylist(item: MediaItem): Promise<void> {
+    this.playlistToken++;
+    const token: number = this.playlistToken;
+    this.episodeList = [];
+    this.playlistLoading = false;
+    const k: string = item.kind;
+    if (k === Kinds.SONG || k === Kinds.ALBUM || k === Kinds.ARTIST || k === Kinds.LIBRARY) { return; }
+    const isLocal: boolean = item.sourceId === 'local' || (item.localUri !== undefined && item.localUri.length > 0);
+    if (isLocal) {
+      if (k === Kinds.VIDEO || k === Kinds.MOVIE || k === Kinds.EPISODE) {
+        const list: MediaItem[] = [];
+        for (let i = 0; i < this.localVideos.length; i++) { list.push(this.localVideos[i]); }
+        this.episodeList = list;
+      }
+      return;
+    }
+    if (k !== Kinds.EPISODE) { return; }
+    const seasonId: string = item.seasonId === undefined ? '' : item.seasonId;
+    const seriesId: string = item.seriesId === undefined ? '' : item.seriesId;
+    const parentId: string = seasonId.length > 0 ? seasonId : seriesId;
+    if (parentId.length === 0) { return; }
+    const client: MediaClient | null = this.clientForSource(item.sourceId);
+    if (client === null) { return; }
+    this.playlistLoading = true;
+    try {
+      const season: MediaItem = {
+        id: parentId,
+        sourceId: item.sourceId,
+        kind: Kinds.SEASON,
+        title: item.title,
+        subtitle: '',
+        overview: '',
+        poster: '',
+        backdrop: '',
+        extra: '',
+        parentId: seriesId
+      };
+      const list: MediaItem[] = await client.children(season);
+      if (token !== this.playlistToken) { return; }
+      this.episodeList = list;
+      AppLog.info('Playlist', '播放列表：已加载 ' + list.length + ' 集（当前 ' + item.title + '）');
+    } catch (e) {
+      if (token === this.playlistToken) { this.episodeList = []; }
+    }
+    if (token === this.playlistToken) { this.playlistLoading = false; }
+  }
+
+  private playlistIndex(): number {
+    const cur: MediaItem | null = this.playingItem;
+    if (cur === null) { return -1; }
+    for (let i = 0; i < this.episodeList.length; i++) {
+      if (this.episodeList[i].id === cur.id && this.episodeList[i].sourceId === cur.sourceId) { return i; }
+    }
+    return -1;
+  }
+
+  private hasPrevEpisode(): boolean {
+    return this.playlistIndex() > 0;
+  }
+
+  private hasNextEpisode(): boolean {
+    const i: number = this.playlistIndex();
+    return i >= 0 && i < this.episodeList.length - 1;
+  }
+
+  private playPrevEpisode(): void {
+    const i: number = this.playlistIndex();
+    if (i <= 0) { return; }
+    this.playEpisodeAt(i - 1);
+  }
+
+  private playNextEpisode(): void {
+    const i: number = this.playlistIndex();
+    if (i < 0 || i >= this.episodeList.length - 1) { return; }
+    this.playEpisodeAt(i + 1);
+  }
+
+  private playEpisodeAt(index: number): void {
+    if (index < 0 || index >= this.episodeList.length) { return; }
+    const ep: MediaItem = this.episodeList[index];
+    this.showPlaylistPanel = false;
+    AppLog.info('Playlist', '切换剧集：' + ep.title);
+    this.startPlayback(ep, false, false);
+  }
+
+  // ---- mini video window (小窗口化) ----
+
+  private miniVideoActive(): boolean {
+    return this.miniMode && !this.engineIsAudio();
+  }
+
+  private windowDensity(): number {
+    if (this.floatHostReady) {
+      const d: number = this.floating.getDensity();
+      if (d > 0) { return d; }
+    }
+    try {
+      const d: number = display.getDefaultDisplaySync().densityPixels;
+      if (d !== undefined && d > 0) { return d; }
+    } catch (e) {
+      // ignore
+    }
+    return 1;
+  }
+
+  private screenWpx(): number {
+    if (this.floatHostReady) {
+      const w: number = this.floating.getScreenWidth();
+      if (w > 0) { return w; }
+    }
+    try {
+      const d: display.Display = display.getDefaultDisplaySync();
+      if (d.width !== undefined && d.width > 0) { return d.width; }
+    } catch (e) {
+      // ignore
+    }
+    return 1280;
+  }
+
+  private screenHpx(): number {
+    if (this.floatHostReady) {
+      const h: number = this.floating.getScreenHeight();
+      if (h > 0) { return h; }
+    }
+    try {
+      const d: display.Display = display.getDefaultDisplaySync();
+      if (d.height !== undefined && d.height > 0) { return d.height; }
+    } catch (e) {
+      // ignore
+    }
+    return 860;
+  }
+
+  private enterMiniWindow(): void {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null || this.engineIsAudio()) { return; }
+    this.miniExpandToken++;
+    if (this.videoFullscreen) {
+      // Leave fullscreen first so the window can be resized to the compact mini frame.
+      this.setVideoFullscreen(false);
+      setTimeout(() => {
+        if (!this.appDisappearing && this.playingDesc !== null) { this.enterMiniWindow(); }
+      }, 380);
+      return;
+    }
+    this.showControls = true;
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showQualityPanel = false;
+    this.showAspectPanel = false;
+    this.showPlaylistPanel = false;
+    this.showCastPanel = false;
+    this.hideToken++;
+    if (!this.miniTopmost) {
+      // Non-topmost desktop mini window: the main window itself becomes the compact player
+      // window so it stacks with other application windows like a regular window.
+      this.enterNormalMiniWindow();
+      return;
+    }
+    if (this.floatHostReady) {
+      // Desktop-level mini window first: a TYPE_FLOAT window independent from the app
+      // window, top-most on the desktop; the main window is minimized automatically so the
+      // desktop only keeps this video mini window.
+      this.videoMiniWanted = true;
+      this.videoMiniNotified = '';
+      this.floating.resetVideoFailure();
+      AppLog.info('Playback', '进入桌面级视频小窗（系统悬浮窗，主窗口将自动最小化）：置顶=' + this.miniTopmost);
+      this.pushFloatSnapshots();
+      this.syncFloats();
+      return;
+    }
+    this.enterInAppMiniWindow();
+  }
+
+  // Non-topmost desktop mini window: shrink the main window itself to the compact 16:9
+  // player frame (no TYPE_FLOAT, ordinary window stacking with other apps).
+  private enterNormalMiniWindow(): void {
+    const d: number = this.windowDensity();
+    const sw: number = this.screenWpx();
+    const sh: number = this.screenHpx();
+    let wpx: number = Math.round(VIDEO_MINI_WINDOW_W * d);
+    let hpx: number = Math.round(VIDEO_MINI_WINDOW_H * d);
+    let x: number = 0;
+    let y: number = 0;
+    if (this.windowState.hasVideo && this.windowState.videoW > 0 && this.windowState.videoH > 0) {
+      wpx = this.windowState.videoW;
+      hpx = this.windowState.videoH;
+      x = this.windowState.videoX;
+      y = this.windowState.videoY;
+    } else {
+      const def: WindowPoint = defaultVideoPosition(sw, sh, wpx, hpx);
+      x = def.x;
+      y = def.y;
+    }
+    this.beginNormalMiniState();
+    this.applyNormalMiniFrame(x, y, wpx, hpx);
+    AppLog.info('Playback', '进入未置顶桌面小窗（普通窗口层叠，主窗口缩小为小窗）：' + wpx + '×' + hpx +
+      ' px，位置 ' + x + ',' + y);
+  }
+
+  private beginNormalMiniState(): void {
+    this.normalMiniToken++;
+    this.windowRectToken++;
+    if (!this.desktopMiniNormal) {
+      const mw: window.Window | null = this.mainWindow();
+      if (mw !== null) {
+        try {
+          const r: window.Rect = mw.getWindowProperties().windowRect;
+          if (r.width > 0 && r.height > 0) {
+            const saved: window.Rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+            this.normalRestoreRect = saved;
+          }
+        } catch (e) {
+          // keep the default restore rect
+        }
+      }
+    }
+    this.desktopMiniNormal = true;
+    this.miniMode = true;
+    this.miniX = 0;
+    this.miniY = 0;
+  }
+
+  private applyNormalMiniFrame(x: number, y: number, wpx: number, hpx: number): void {
+    const mw: window.Window | null = this.mainWindow();
+    const d: number = this.windowDensity();
+    const sw: number = this.screenWpx();
+    const sh: number = this.screenHpx();
+    let w: number = wpx;
+    const minW: number = Math.round(VIDEO_MINI_MIN_W * d);
+    const maxW: number = Math.max(minW, Math.min(Math.round(VIDEO_MINI_MAX_W * d), sw - 16));
+    if (w < minW) { w = minW; }
+    if (w > maxW) { w = maxW; }
+    let h: number = Math.round(w * 9 / 16);
+    const minH: number = Math.round(VIDEO_MINI_MIN_H * d);
+    if (h < minH) {
+      h = minH;
+      w = Math.round(h * 16 / 9);
+    }
+    let px: number = Math.round(x);
+    let py: number = Math.round(y);
+    const maxX: number = Math.max(0, sw - w);
+    const maxY: number = Math.max(0, sh - h);
+    if (px < 0) { px = 0; }
+    if (px > maxX) { px = maxX; }
+    if (py < 0) { py = 0; }
+    if (py > maxY) { py = maxY; }
+    this.normalMiniX = px;
+    this.normalMiniY = py;
+    this.normalMiniW = w;
+    this.normalMiniH = h;
+    this.miniW = Math.round(w / d);
+    this.miniH = Math.round(h / d);
+    this.miniX = 0;
+    this.miniY = 0;
+    this.windowState.videoX = px;
+    this.windowState.videoY = py;
+    this.windowState.videoW = w;
+    this.windowState.videoH = h;
+    this.windowState.hasVideo = true;
+    if (mw === null) { return; }
+    try {
+      const tp: Promise<void> = mw.setWindowTopmost(false);
+      if (tp !== undefined && tp !== null) {
+        tp.catch((err: BusinessError) => {
+          // not fatal: the main window is already a normal stacking window
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+    try {
+      mw.setWindowDecorVisible(false);
+    } catch (e) {
+      AppLog.warn('Playback', '隐藏主窗口标题栏失败：' + this.errText(e as Object));
+    }
+    try {
+      mw.setWindowBackgroundColor('#000000');
+    } catch (e) {
+      // ignore
+    }
+    try {
+      const cr: Promise<void> = mw.setWindowCornerRadius(VIDEO_MINI_RADIUS);
+      if (cr !== undefined && cr !== null) {
+        cr.catch((err: BusinessError) => {
+          // rounded corners are cosmetic
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+    try {
+      mw.resize(w, h).then(() => {
+        return mw.moveWindowTo(px, py);
+      }).then(() => {
+        this.persistWindowState();
+        AppLog.info('Playback', '未置顶桌面小窗窗口已调整为 ' + w + '×' + h + ' px，位置 ' + px + ',' + py);
+      }).catch((err: BusinessError) => {
+        AppLog.warn('Playback', '调整未置顶桌面小窗失败：' + this.errText(err as Object));
+      });
+    } catch (e) {
+      AppLog.warn('Playback', '调用窗口调整接口异常：' + this.errText(e as Object));
+    }
+  }
+
+  private restoreMainWindowFromNormalMini(after?: () => void): void {
+    const mw: window.Window | null = this.mainWindow();
+    if (mw === null) {
+      if (after !== undefined) { after(); }
+      return;
+    }
+    try {
+      mw.setWindowDecorVisible(true);
+    } catch (e) {
+      // ignore
+    }
+    try {
+      const cr: Promise<void> = mw.setWindowCornerRadius(0);
+      if (cr !== undefined && cr !== null) {
+        cr.catch((err: BusinessError) => {
+          // cosmetic
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+    try {
+      mw.setWindowBackgroundColor('#080B14');
+    } catch (e) {
+      // ignore
+    }
+    try {
+      const tp: Promise<void> = mw.setWindowTopmost(false);
+      if (tp !== undefined && tp !== null) {
+        tp.catch((err: BusinessError) => {
+          // not fatal
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+    const r: window.Rect | null = this.normalRestoreRect;
+    this.normalRestoreRect = null;
+    if (r !== null && r.width > 0 && r.height > 0) {
+      const token: number = ++this.windowRectToken;
+      this.applyRestoredMainRect(mw, r, token, 0, after);
+    } else if (after !== undefined) {
+      after();
+    }
+    this.normalMiniX = 0;
+    this.normalMiniY = 0;
+    this.normalMiniW = 0;
+    this.normalMiniH = 0;
+  }
+
+  // Leaves the non-topmost desktop mini window (main window back to the full player UI).
+  private leaveNormalMiniWindow(after?: () => void): void {
+    if (!this.desktopMiniNormal) {
+      if (after !== undefined) { after(); }
+      return;
+    }
+    this.normalMiniToken++;
+    this.desktopMiniNormal = false;
+    this.miniMode = false;
+    this.restoreMainWindowFromNormalMini(after);
+    AppLog.info('Playback', '退出未置顶桌面小窗，恢复主窗口完整播放界面');
+  }
+
+  // User toggled 置顶 OFF in the TYPE_FLOAT mini window: a TYPE_FLOAT window lives on the
+  // system floating layer and cannot join normal window stacking, so playback moves to the
+  // non-topmost mini window (the main window shrunk to the same frame) without interruption.
+  private switchFloatMiniToNormalWindow(): void {
+    const d: number = this.windowDensity();
+    const sw: number = this.screenWpx();
+    const sh: number = this.screenHpx();
+    let wpx: number = Math.round(VIDEO_MINI_WINDOW_W * d);
+    let hpx: number = Math.round(VIDEO_MINI_WINDOW_H * d);
+    let x: number = 0;
+    let y: number = 0;
+    if (this.windowState.hasVideo && this.windowState.videoW > 0 && this.windowState.videoH > 0) {
+      wpx = this.windowState.videoW;
+      hpx = this.windowState.videoH;
+      x = this.windowState.videoX;
+      y = this.windowState.videoY;
+    } else {
+      const def: WindowPoint = defaultVideoPosition(sw, sh, wpx, hpx);
+      x = def.x;
+      y = def.y;
+    }
+    this.videoMiniWanted = false;
+    this.videoMiniFloat = false;
+    this.beginNormalMiniState();
+    const token: number = this.normalMiniToken;
+    this.syncFloats();
+    setTimeout(() => {
+      if (token !== this.normalMiniToken || this.appDisappearing || !this.desktopMiniNormal) { return; }
+      this.applyNormalMiniFrame(x, y, wpx, hpx);
+      this.scheduleRebindMainSurface();
+    }, 300);
+    AppLog.info('Playback', '取消置顶：由系统悬浮小窗切换为普通窗口层叠小窗（继续播放）');
+  }
+
+  // User toggled 置顶 ON while in the non-topmost mini window: restore the main window and
+  // hand playback back to the top-most TYPE_FLOAT mini window.
+  private switchNormalMiniToFloatWindow(): void {
+    if (this.normalMiniW > 0 && this.normalMiniH > 0) {
+      this.windowState.videoX = this.normalMiniX;
+      this.windowState.videoY = this.normalMiniY;
+      this.windowState.videoW = this.normalMiniW;
+      this.windowState.videoH = this.normalMiniH;
+      this.windowState.hasVideo = true;
+    }
+    this.normalMiniToken++;
+    this.desktopMiniNormal = false;
+    this.miniMode = false;
+    this.restoreMainWindowFromNormalMini();
+    if (this.playingDesc === null || this.engineIsAudio()) { return; }
+    if (!this.floatHostReady) {
+      this.enterInAppMiniWindow();
+      return;
+    }
+    this.videoMiniWanted = true;
+    this.videoMiniNotified = '';
+    this.floating.resetVideoFailure();
+    this.pushFloatSnapshots();
+    this.syncFloats();
+    AppLog.info('Playback', '置顶小窗：切换回系统悬浮小窗（TYPE_FLOAT）');
+  }
+
+  // Fallback when the desktop float window cannot be created (or the float host is not ready):
+  // the in-app mini overlay stays inside the app window.
+  private enterInAppMiniWindow(): void {
+    if (this.engineIsAudio()) { return; }
+    const w: number = Math.max(320, Math.min(520, Math.round(this.rootW * 0.4)));
+    const h: number = Math.round(w * 9 / 16);
+    this.miniW = w;
+    this.miniH = h;
+    this.miniX = Math.max(16, this.rootW - w - 28);
+    this.miniY = Math.max(16, Math.round((this.rootH - h) / 2));
+    this.miniMode = true;
+    this.videoMiniFloat = false;
+    this.showControls = true;
+    AppLog.info('Playback', '进入应用内小窗口播放：' + w + '×' + h + '，置顶=' + this.miniTopmost);
+    this.applyMiniTopmost(this.miniTopmost);
+  }
+
+  // Closing the mini video window returns to the default player view and keeps playback
+  // running (no stop / no interruption).
+  private closeVideoMiniToPlayer(): void {
+    AppLog.info('Playback', '关闭视频小窗：返回默认播放界面并继续播放');
+    this.exitMiniWindow();
+    if (this.playingDesc !== null) {
+      this.expandPlayer();
+    }
+  }
+
+  // afterRestore (optional) runs once the main window is shown again (after the minimized
+  // window has been restored); used by expandMiniToFullscreen to enter fullscreen only after
+  // the pre-mini geometry is back.
+  private exitMiniWindow(afterRestore?: () => void): void {
+    if (this.desktopMiniNormal) {
+      // leaveNormalMiniWindow restores the pre-mini rect first and then runs afterRestore.
+      this.leaveNormalMiniWindow(afterRestore);
+      this.showControls = true;
+      this.scheduleRebindMainSurface();
+      this.scheduleHideControls();
+      return;
+    }
+    if (this.videoMiniFloat || this.videoMiniWanted) {
+      this.videoMiniWanted = false;
+      this.videoMiniFloat = false;
+      this.showControls = true;
+      AppLog.info('Playback', '退出桌面级视频小窗，恢复主窗口播放画面');
+      this.syncFloats();
+      this.restoreMainWindowIfMinimized(afterRestore);
+      this.scheduleRebindMainSurface();
+      this.scheduleHideControls();
+      return;
+    }
+    if (!this.miniMode) {
+      if (afterRestore !== undefined) { afterRestore(); }
+      return;
+    }
+    this.miniMode = false;
+    this.applyMiniTopmost(false);
+    this.showControls = true;
+    this.scheduleHideControls();
+    AppLog.info('Playback', '退出小窗口，恢复全屏播放画面');
+    if (afterRestore !== undefined) { afterRestore(); }
+  }
+
+  private toggleMiniTopmost(): void {
+    this.miniTopmost = !this.miniTopmost;
+    if (this.videoMiniFloat || this.videoMiniWanted) {
+      if (!this.miniTopmost) {
+        this.switchFloatMiniToNormalWindow();
+      } else {
+        this.pushFloatSnapshots();
+      }
+    } else if (this.desktopMiniNormal) {
+      if (this.miniTopmost) {
+        this.switchNormalMiniToFloatWindow();
+      }
+    } else {
+      this.applyMiniTopmost(this.miniTopmost);
+    }
+    this.toast(this.miniTopmost ? '小窗已置顶：保持在其他窗口之上' : '已取消小窗置顶：按普通窗口层叠，不再始终置顶');
+  }
+
+  private applyMiniTopmost(on: boolean): void {
+    const w: window.Window | null = this.mainWindow();
+    if (w === null) { return; }
+    try {
+      w.setWindowTopmost(on).then(() => {
+        AppLog.info('Playback', '主窗口置顶状态：' + (on ? '已置顶' : '已取消置顶'));
+      }).catch((err: BusinessError) => {
+        AppLog.warn('Playback', '设置窗口置顶失败（code=' + (err.code === undefined ? 0 : err.code) + '）：' +
+          (err.message === undefined ? '' : err.message));
+      });
+    } catch (e) {
+      AppLog.warn('Playback', '调用窗口置顶接口异常');
+    }
+  }
+
+  private beginMiniDrag(): void {
+    this.miniDragX = this.miniX;
+    this.miniDragY = this.miniY;
+    this.hideToken++;
+    if (this.desktopMiniNormal) {
+      this.normalDragX = this.normalMiniX;
+      this.normalDragY = this.normalMiniY;
+    }
+  }
+
+  private updateMiniDrag(dx: number, dy: number): void {
+    if (this.desktopMiniNormal) {
+      const d: number = this.windowDensity();
+      const sw: number = this.screenWpx();
+      const sh: number = this.screenHpx();
+      let x: number = Math.round(this.normalDragX + dx * d);
+      let y: number = Math.round(this.normalDragY + dy * d);
+      const maxX: number = Math.max(0, sw - this.normalMiniW);
+      const maxY: number = Math.max(0, sh - this.normalMiniH);
+      if (x < 0) { x = 0; }
+      if (x > maxX) { x = maxX; }
+      if (y < 0) { y = 0; }
+      if (y > maxY) { y = maxY; }
+      if (x === this.normalMiniX && y === this.normalMiniY) { return; }
+      this.normalMiniX = x;
+      this.normalMiniY = y;
+      const mw: window.Window | null = this.mainWindow();
+      if (mw !== null) {
+        try {
+          const mp: Promise<void> = mw.moveWindowTo(x, y);
+          if (mp !== undefined && mp !== null) {
+            mp.catch((err: BusinessError) => {
+              // ignore transient move failures while dragging
+            });
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      return;
+    }
+    let x: number = this.miniDragX + dx;
+    let y: number = this.miniDragY + dy;
+    const maxX: number = Math.max(0, this.rootW - this.miniW);
+    const maxY: number = Math.max(0, this.rootH - this.miniH);
+    if (x < 0) { x = 0; }
+    if (x > maxX) { x = maxX; }
+    if (y < 0) { y = 0; }
+    if (y > maxY) { y = maxY; }
+    this.miniX = Math.round(x);
+    this.miniY = Math.round(y);
+  }
+
+  private beginMiniResize(): void {
+    this.miniResizeW = this.miniW;
+    this.miniResizeH = this.miniH;
+    this.hideToken++;
+    if (this.desktopMiniNormal) {
+      this.normalResizeW = this.normalMiniW;
+      this.normalResizeH = this.normalMiniH;
+    }
+  }
+
+  private updateMiniResize(dx: number, dy: number): void {
+    if (this.desktopMiniNormal) {
+      const d: number = this.windowDensity();
+      const sw: number = this.screenWpx();
+      const sh: number = this.screenHpx();
+      const minW: number = Math.round(VIDEO_MINI_MIN_W * d);
+      const maxW: number = Math.max(minW, Math.min(Math.round(VIDEO_MINI_MAX_W * d), sw - 16,
+        sw - this.normalMiniX));
+      const maxH: number = Math.max(Math.round(VIDEO_MINI_MIN_H * d), sh - this.normalMiniY);
+      let w: number = this.normalResizeW + dx * d;
+      if (Math.abs(dy) > Math.abs(dx)) {
+        w = (this.normalResizeH + dy * d) * 16 / 9;
+      }
+      if (w < minW) { w = minW; }
+      if (w > maxW) { w = maxW; }
+      let h: number = Math.round(w * 9 / 16);
+      if (h > maxH) {
+        h = maxH;
+        w = Math.round(h * 16 / 9);
+      }
+      w = Math.round(w);
+      h = Math.round(h);
+      if (w === this.normalMiniW && h === this.normalMiniH) { return; }
+      this.normalMiniW = w;
+      this.normalMiniH = h;
+      this.miniW = Math.round(w / d);
+      this.miniH = Math.round(h / d);
+      const mw: window.Window | null = this.mainWindow();
+      if (mw !== null) {
+        try {
+          const rp: Promise<void> = mw.resize(w, h);
+          if (rp !== undefined && rp !== null) {
+            rp.catch((err: BusinessError) => {
+              // ignore transient resize failures while dragging
+            });
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      return;
+    }
+    const maxW: number = Math.max(240, this.rootW - this.miniX);
+    const maxH: number = Math.max(135, this.rootH - this.miniY);
+    let w: number = this.miniResizeW + dx;
+    let h: number = w * 9 / 16;
+    if (Math.abs(dy) > Math.abs(dx)) {
+      h = this.miniResizeH + dy;
+      w = h * 16 / 9;
+    }
+    if (w < 240) { w = 240; h = w * 9 / 16; }
+    if (h < 135) { h = 135; w = h * 16 / 9; }
+    if (w > maxW) { w = maxW; h = w * 9 / 16; }
+    if (h > maxH) { h = maxH; w = h * 16 / 9; }
+    this.miniW = Math.round(w);
+    this.miniH = Math.round(h);
+  }
+
+  // Persists the geometry of the non-topmost mini window after a drag / resize gesture ended.
+  private finishMiniDragResize(): void {
+    if (!this.desktopMiniNormal) { return; }
+    const mw: window.Window | null = this.mainWindow();
+    if (mw !== null) {
+      try {
+        const r: window.Rect = mw.getWindowProperties().windowRect;
+        if (r.width > 0 && r.height > 0) {
+          this.normalMiniX = Math.round(r.left);
+          this.normalMiniY = Math.round(r.top);
+          this.normalMiniW = Math.round(r.width);
+          this.normalMiniH = Math.round(r.height);
+        }
+      } catch (e) {
+        // keep the tracked geometry
+      }
+    }
+    this.windowState.videoX = this.normalMiniX;
+    this.windowState.videoY = this.normalMiniY;
+    this.windowState.videoW = this.normalMiniW;
+    this.windowState.videoH = this.normalMiniH;
+    this.windowState.hasVideo = true;
+    this.persistWindowState();
+  }
+
+  // ---- fullscreen playback (icon button / double click / Enter key) ----
+
+  private toggleFullscreen(): void {
+    if (this.engineIsAudio() || this.playingDesc === null || !this.playerOpen || this.playerMinimized) { return; }
+    if (this.miniMode || this.desktopMiniNormal || this.videoMiniFloat) { return; }
+    this.setVideoFullscreen(!this.videoFullscreen);
+  }
+
+  private captureWindowRect(w: window.Window): window.Rect | null {
+    try {
+      const r: window.Rect = w.getWindowProperties().windowRect;
+      if (r !== undefined && r !== null && r.width > 0 && r.height > 0) {
+        const copy: window.Rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+        return copy;
+      }
+    } catch (e) {
+      // window rect unavailable on this build
+    }
+    return null;
+  }
+
+  private setVideoFullscreen(on: boolean): void {
+    if (this.videoFullscreen === on) { return; }
+    const valid: boolean = this.playingDesc !== null && !this.engineIsAudio();
+    this.videoFullscreen = on && valid;
+    this.fullscreenRestoreSeq++;
+    if (!valid) { return; }
+    const w: window.Window | null = this.mainWindow();
+    if (w === null) {
+      AppLog.warn('Playback', '全屏切换跳过：未取得主窗口引用');
+      return;
+    }
+    const seq: number = this.fullscreenRestoreSeq;
+    if (on) {
+      // Remember the pre-fullscreen window geometry so exiting fullscreen restores the exact
+      // size / position.
+      if (this.fullscreenRestoreRect === null) {
+        this.fullscreenRestoreRect = this.captureWindowRect(w);
+        if (this.fullscreenRestoreRect !== null) {
+          AppLog.info('Playback', '记录全屏前窗口尺寸：' + this.fullscreenRestoreRect.width + '×' +
+            this.fullscreenRestoreRect.height + '，位置 ' + this.fullscreenRestoreRect.left + ',' +
+            this.fullscreenRestoreRect.top + '，状态 ' + this.windowStatusLabel(w));
+        } else {
+          AppLog.warn('Playback', '记录全屏前窗口尺寸失败：windowRect 不可用，退出全屏将无法还原尺寸');
+        }
+      }
+      this.applyFullscreenChrome(w, true);
+      this.applyFullscreenFrame(w, seq, 0);
+      this.showControls = true;
+      this.scheduleHideControls();
+      this.focusPlaybackRoot();
+      this.toast('已进入全屏播放：双击画面或按 Enter / Esc 退出');
+      AppLog.info('Playback', '进入全屏播放');
+    } else {
+      const saved: window.Rect | null = this.fullscreenRestoreRect;
+      this.fullscreenRestoreRect = null;
+      AppLog.info('Playback', '退出全屏播放：目标尺寸 ' + (saved === null ? '未记录' : saved.width + '×' +
+        saved.height + '，位置 ' + saved.left + ',' + saved.top) + '，当前状态 ' + this.windowStatusLabel(w));
+      this.restoreAfterFullscreen(w, saved, seq);
+      this.showControls = true;
+      this.toast('已退出全屏播放');
+    }
+  }
+
+  private windowStatusOf(w: window.Window): window.WindowStatusType | null {
+    try {
+      return w.getWindowStatus();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  private windowStatusLabel(w: window.Window): string {
+    const st: window.WindowStatusType | null = this.windowStatusOf(w);
+    if (st === null) { return '未知'; }
+    return '' + st;
+  }
+
+  // Fullscreen only toggles the window decoration (title bar). v2.8: setWindowLayoutFullScreen
+  // and setWindowSystemBarEnable are no longer called — on this desktop the former could
+  // leave the window in a non-floating state, after which resize() / moveWindowTo() are
+  // rejected (1300002) and recover() is unsupported (801), so exiting fullscreen could not
+  // restore the pre-fullscreen size. The window itself is resized in applyFullscreenFrame.
+  private applyFullscreenChrome(w: window.Window, on: boolean): void {
+    try {
+      w.setWindowDecorVisible(!on);
+    } catch (e) {
+      AppLog.warn('Playback', '切换窗口标题栏失败（' + (on ? '隐藏' : '显示') + '）：' + this.errText(e as Object));
+    }
+  }
+
+  // Fullscreen geometry is applied explicitly on the floating window: move to (0,0) first and
+  // then resize to the display size (kept within the window size limits reported by the
+  // system). The maximize() / recover() APIs are never used because recover() is unsupported
+  // on this desktop. Each failure is logged and retried up to 3 times.
+  private applyFullscreenFrame(w: window.Window, seq: number, attempt: number): void {
+    if (seq !== this.fullscreenRestoreSeq || this.appDisappearing) { return; }
+    const sw: number = this.screenWpx();
+    const sh: number = this.screenHpx();
+    if (sw <= 0 || sh <= 0) { return; }
+    const st0: window.WindowStatusType | null = this.windowStatusOf(w);
+    if ((st0 === window.WindowStatusType.MAXIMIZE || st0 === window.WindowStatusType.FULL_SCREEN) && attempt === 0) {
+      AppLog.info('Playback', '全屏前窗口处于最大化 / 全屏状态（' + st0 + '），先尝试恢复悬浮状态');
+      try {
+        const rp: Promise<void> = w.recover();
+        if (rp !== undefined && rp !== null) {
+          rp.then(() => {
+            this.applyFullscreenFrame(w, seq, 1);
+          }).catch((err: BusinessError) => {
+            AppLog.warn('Playback', '恢复悬浮状态不可用（' + this.errText(err as Object) + '），继续显式调整窗口尺寸');
+            this.applyFullscreenFrame(w, seq, 1);
+          });
+          return;
+        }
+      } catch (e) {
+        AppLog.warn('Playback', '调用恢复悬浮状态异常：' + this.errText(e as Object));
+      }
+    }
+    let tw: number = sw;
+    let th: number = sh;
+    try {
+      const lim: window.WindowLimits = w.getWindowLimits();
+      if (lim !== undefined && lim !== null) {
+        if (lim.maxWidth !== undefined && lim.maxWidth > 0 && lim.maxWidth < tw) { tw = lim.maxWidth; }
+        if (lim.maxHeight !== undefined && lim.maxHeight > 0 && lim.maxHeight < th) { th = lim.maxHeight; }
+        if (attempt === 0) {
+          AppLog.info('Playback', '全屏窗口尺寸：系统上限 ' + (lim.maxWidth === undefined ? 0 : lim.maxWidth) + '×' +
+            (lim.maxHeight === undefined ? 0 : lim.maxHeight) + '，屏幕 ' + sw + '×' + sh + '，使用 ' + tw + '×' + th);
+        }
+      }
+    } catch (e) {
+      // window limits unavailable: use the display size
+    }
+    try {
+      const mp: Promise<void> = w.moveWindowTo(0, 0);
+      if (mp === undefined || mp === null) { return; }
+      mp.then(() => {
+        return w.resize(tw, th);
+      }).then(() => {
+        if (seq !== this.fullscreenRestoreSeq) { return; }
+        const r: window.Rect | null = this.captureWindowRect(w);
+        AppLog.info('Playback', '全屏播放：窗口已铺满屏幕 ' + tw + '×' + th + ' px' +
+          (r !== null ? '（实际 ' + r.width + '×' + r.height + '，位置 ' + r.left + ',' + r.top + '）' : '') +
+          '，状态 ' + this.windowStatusLabel(w));
+      }).catch((err: BusinessError) => {
+        AppLog.warn('Playback', '设置全屏窗口尺寸失败（第 ' + (attempt + 1) + ' 次）：' + this.errText(err as Object));
+        if (attempt < 2) {
+          setTimeout(() => {
+            this.applyFullscreenFrame(w, seq, attempt + 1);
+          }, 240);
+        }
+      });
+    } catch (e) {
+      AppLog.warn('Playback', '调用全屏窗口尺寸接口异常：' + this.errText(e as Object));
+    }
+  }
+
+  private rectsNear(a: window.Rect | null, b: window.Rect): boolean {
+    if (a === null) { return false; }
+    return Math.abs(a.left - b.left) <= 2 && Math.abs(a.top - b.top) <= 2 &&
+      Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
+  }
+
+  // Restores the windowed chrome, verifies that the window really returned to the
+  // pre-fullscreen geometry and explicitly resizes / moves it back if the desktop kept the
+  // fullscreen frame. Retries a few times and gives up as soon as the window entered a mini
+  // window or another fullscreen transition (fullscreenRestoreSeq changes).
+  private restoreAfterFullscreen(w: window.Window, saved: window.Rect | null, seq: number): void {
+    this.applyFullscreenChrome(w, false);
+    if (saved !== null && saved.width > 0 && saved.height > 0) {
+      this.applyFullscreenRestoreRect(w, saved, seq, 0);
+    } else {
+      AppLog.warn('Playback', '退出全屏：未记录全屏前尺寸，跳过窗口矩形还原');
+    }
+    this.scheduleRebindMainSurface();
+  }
+
+  private applyFullscreenRestoreRect(w: window.Window, saved: window.Rect, seq: number, attempt: number): void {
+    setTimeout(() => {
+      if (seq !== this.fullscreenRestoreSeq || this.appDisappearing) { return; }
+      if (this.miniMode || this.desktopMiniNormal || this.videoMiniFloat || this.videoMiniWanted) { return; }
+      const cur: window.Rect | null = this.captureWindowRect(w);
+      if (this.rectsNear(cur, saved)) {
+        if (attempt === 0) {
+          AppLog.info('Playback', '退出全屏：窗口已回到全屏前尺寸 ' + saved.width + '×' + saved.height +
+            '，位置 ' + saved.left + ',' + saved.top);
+        }
+        return;
+      }
+      const st: window.WindowStatusType | null = this.windowStatusOf(w);
+      if (attempt === 0) {
+        AppLog.info('Playback', '退出全屏：当前窗口 ' +
+          (cur === null ? '未知' : cur.width + '×' + cur.height + ' @' + cur.left + ',' + cur.top) +
+          '，状态 ' + (st === null ? '未知' : st) + ' → 恢复为 ' + saved.width + '×' + saved.height +
+          ' @' + saved.left + ',' + saved.top);
+      }
+      if (st === window.WindowStatusType.MAXIMIZE || st === window.WindowStatusType.FULL_SCREEN) {
+        try {
+          const rp: Promise<void> = w.recover();
+          if (rp !== undefined && rp !== null) {
+            rp.catch((err: BusinessError) => {
+              // ignore: the explicit resize below still retries
+            });
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      try {
+        const rp: Promise<void> = w.resize(saved.width, saved.height);
+        if (rp !== undefined && rp !== null) {
+          rp.then(() => {
+            return w.moveWindowTo(saved.left, saved.top);
+          }).then(() => {
+            AppLog.info('Playback', '退出全屏：已恢复全屏前窗口尺寸 ' + saved.width + '×' + saved.height +
+              '，位置 ' + saved.left + ',' + saved.top);
+          }).catch((err: BusinessError) => {
+            AppLog.warn('Playback', '恢复全屏前窗口尺寸失败（第 ' + (attempt + 1) + ' 次）：' + this.errText(err as Object));
+          });
+        }
+      } catch (e) {
+        // ignore
+      }
+      if (attempt < 4) {
+        const next: number = attempt + 1;
+        setTimeout(() => {
+          this.applyFullscreenRestoreRect(w, saved, seq, next);
+        }, 260);
+      }
+    }, attempt === 0 ? 200 : 0);
+  }
+
+  // Expanding a mini window (expand icon, double click or Enter while a mini window is active)
+  // returns to the main player window and enters fullscreen playback without stopping playback.
+  private expandMiniToFullscreen(): void {
+    if (this.playingDesc === null || this.engineIsAudio()) { return; }
+    const fromFloat: boolean = this.videoMiniFloat || this.videoMiniWanted;
+    const fromNormal: boolean = this.desktopMiniNormal;
+    const fromInApp: boolean = this.miniMode && !fromNormal;
+    if (!fromFloat && !fromNormal && !fromInApp) { return; }
+    this.miniExpandToken++;
+    const token: number = this.miniExpandToken;
+    AppLog.info('Playback', '小窗展开：返回主窗口并进入全屏播放');
+    const enterFullscreen: (delayMs: number) => void = (delayMs: number): void => {
+      setTimeout(() => {
+        if (token !== this.miniExpandToken || this.appDisappearing || this.playingDesc === null) { return; }
+        if (this.miniMode || this.desktopMiniNormal || this.videoMiniFloat || this.videoMiniWanted) { return; }
+        if (!this.playerOpen || this.playerMinimized) { return; }
+        this.setVideoFullscreen(true);
+      }, delayMs);
+    };
+    if (fromFloat) {
+      // The TYPE_FLOAT mini window minimized the main window: exitMiniWindow runs the callback
+      // only after the main window is shown and its pre-mini rect is restored, so the saved
+      // fullscreen rect is the normal window size (exiting fullscreen returns to it).
+      this.exitMiniWindow(() => {
+        if (token === this.miniExpandToken) { enterFullscreen(160); }
+      });
+      this.expandPlayer();
+      return;
+    }
+    if (fromNormal) {
+      // Non-topmost mini window: wait until the main window rect is restored, then fullscreen.
+      this.exitMiniWindow(() => {
+        if (token === this.miniExpandToken) { enterFullscreen(160); }
+      });
+      return;
+    }
+    this.exitMiniWindow();
+    enterFullscreen(160);
+  }
+
+  private focusPlaybackRoot(): void {
+    setTimeout(() => {
+      try {
+        focusControl.requestFocus('kgdPlayerRoot');
+      } catch (e) {
+        // focus request is best-effort
+      }
+    }, 80);
+  }
+
+  // Enter (main keyboard / numpad) toggles fullscreen playback while the video player is open;
+  // in a mini window it expands to fullscreen. Esc exits fullscreen playback.
+  private onRootKeyEvent(event: KeyEvent): void {
+    if (event.type !== KeyType.Down) { return; }
+    if (!this.playerOpen || this.playingDesc === null || this.engineIsAudio() || this.playerMinimized) { return; }
+    const code: number = event.keyCode;
+    const isEnter: boolean = code === 2054 || code === 2119;
+    if (this.miniMode || this.desktopMiniNormal || this.videoMiniFloat) {
+      if (isEnter) {
+        this.expandMiniToFullscreen();
+        try {
+          event.stopPropagation();
+        } catch (e) {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (isEnter) {
+      this.toggleFullscreen();
+      try {
+        event.stopPropagation();
+      } catch (e) {
+        // ignore
+      }
+      return;
+    }
+    if (code === 2070 && this.videoFullscreen) {
+      this.setVideoFullscreen(false);
+      try {
+        event.stopPropagation();
+      } catch (e) {
+        // ignore
+      }
+    }
+  }
+
+  // ---- LAN casting (视频投放) ----
+
+  private toggleCastPanel(): void {
+    this.showCastPanel = !this.showCastPanel;
+    if (this.showCastPanel) {
+      this.showTrackPanel = false;
+      this.showDebug = false;
+      this.showQualityPanel = false;
+      this.showAspectPanel = false;
+      this.showPlaylistPanel = false;
+      this.showControls = true;
+      this.hideToken++;
+      this.scanCastDevices();
+    } else {
+      this.scheduleHideControls();
+    }
+  }
+
+  private async scanCastDevices(): Promise<void> {
+    if (this.castScanning) { return; }
+    this.castScanning = true;
+    this.castStatus = '正在局域网内搜索支持投放的设备…';
+    try {
+      const list: CastDevice[] = await discoverCastDevices(3000);
+      this.castDevices = list;
+      this.castStatus = list.length > 0 ? '发现 ' + list.length + ' 台设备，点击「投放」发送当前视频' :
+        '未发现支持 DLNA 投放的设备：请确认电视 / 手机 / 平板 / 电脑与设备在同一局域网，并已开启投屏或 DLNA 接收功能';
+    } catch (e) {
+      this.castDevices = [];
+      this.castStatus = '搜索投放设备失败';
+    }
+    this.castScanning = false;
+  }
+
+  private activeCastDevice(): CastDevice | null {
+    for (let i = 0; i < this.castDevices.length; i++) {
+      if (this.castDevices[i].id === this.castDeviceId) { return this.castDevices[i]; }
+    }
+    return null;
+  }
+
+  private async castCurrentTo(dev: CastDevice): Promise<void> {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null) {
+      this.toast('当前没有正在播放的视频');
+      return;
+    }
+    if (d.isAudio) {
+      this.toast('投放仅支持视频');
+      return;
+    }
+    if (!isCastableUrl(d.url)) {
+      this.castStatus = '当前视频为本地文件或地址无法被局域网设备访问，无法直接投放';
+      return;
+    }
+    this.castStatus = '正在投放到「' + dev.name + '」…';
+    const ok: boolean = await castPlay(dev, d.url, d.title, d.isHls);
+    if (ok) {
+      this.castDeviceId = dev.id;
+      this.castDeviceName = dev.name;
+      this.castStatus = '已投放到「' + dev.name + '」，视频已在设备上播放（本机已暂停）';
+      AppLog.info('Cast', '投放成功：' + dev.name + ' · ' + dev.controlUrl);
+      const e: PlayerEngine | null = this.engine;
+      if (e !== null && this.playState === 'playing') { e.pause(); }
+    } else {
+      this.castStatus = '投放到「' + dev.name + '」失败：设备未接受该播放地址（可能不支持此格式或 AVTransport 控制）';
+      AppLog.warn('Cast', '投放失败：' + dev.name);
+    }
+  }
+
+  private async stopCasting(): Promise<void> {
+    if (this.castDeviceId.length === 0) { return; }
+    const dev: CastDevice | null = this.activeCastDevice();
+    if (dev !== null) {
+      try {
+        await castControl(dev, 'Stop');
+      } catch (e) {
+        // ignore
+      }
+    }
+    this.castDeviceId = '';
+    this.castDeviceName = '';
+    this.castStatus = '已停止投放';
+    AppLog.info('Cast', '已停止投放');
+  }
+
+  private onTrackTap(t: TrackInfo): void {
+    const e: PlayerEngine | null = this.engine;
+    if (e === null) { return; }
+    if (t.type === 2) {
+      if (t.selected) {
+        e.deselectSubtitle(t.index);
+      } else {
+        e.selectTrack(t.index);
+      }
+    } else {
+      e.selectTrack(t.index);
+    }
+    this.showTrackPanel = false;
+    this.scheduleHideControls();
+  }
+
+  // ------------------------------------------------------------------ minimize / floating bar
+
+  private minimizePlayer(): void {
+    if (this.playingDesc === null) { return; }
+    if (this.videoFullscreen) {
+      this.setVideoFullscreen(false);
+    }
+    if (this.desktopMiniNormal) {
+      this.leaveNormalMiniWindow();
+    }
+    this.ensureFloatingPositions();
+    this.playerMinimized = true;
+    if (this.videoMiniWanted || this.videoMiniFloat) {
+      this.videoMiniWanted = false;
+      this.videoMiniFloat = false;
+    }
+    if (this.miniMode) {
+      this.miniMode = false;
+      this.applyMiniTopmost(false);
+    }
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showQualityPanel = false;
+    this.showAspectPanel = false;
+    this.showControls = true;
+    this.hideToken++;
+    this.floating.resetBarFailure();
+    AppLog.info('Playback', '最小化播放器：显示系统级悬浮小条并最小化主窗口（桌面仅保留悬浮窗与桌面歌词）');
+    this.pushFloatSnapshots();
+    this.syncFloats();
+  }
+
+  private expandPlayer(): void {
+    if (this.playingDesc === null) { return; }
+    this.playerOpen = true;
+    this.playerMinimized = false;
+    this.floatFallbackActive = false;
+    if (this.videoMiniWanted || this.videoMiniFloat) {
+      this.videoMiniWanted = false;
+      this.videoMiniFloat = false;
+      this.scheduleRebindMainSurface();
+    }
+    if (this.desktopMiniNormal) {
+      this.leaveNormalMiniWindow();
+    }
+    if (this.miniMode) {
+      this.miniMode = false;
+      this.applyMiniTopmost(false);
+    }
+    this.showControls = true;
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showQualityPanel = false;
+    this.showAspectPanel = false;
+    AppLog.info('Playback', '展开播放器：收起系统悬浮小条并回到主窗口画面');
+    this.focusPlaybackRoot();
+    this.syncFloats();
+    this.scheduleHideControls();
+  }
+
+  private closeOverlay(): void {
+    this.minimizePlayer();
+  }
+
+  // "收起" on the now-playing (audio) page: collapses the player page back to the previous
+  // page (the page the user came from — library / list / etc.) WITHOUT minimizing the player
+  // into the floating bar. Playback keeps running in the background; a compact "正在播放" bar
+  // at the bottom of the main page (and tapping the playing item again) reopens the player.
+  private collapsePlayer(): void {
+    if (this.playingDesc === null) { return; }
+    if (!this.playingDesc.isAudio) {
+      // Video needs its XComponent surface while playing; keep the existing minimize path.
+      this.minimizePlayer();
+      return;
+    }
+    if (this.desktopMiniNormal) {
+      this.leaveNormalMiniWindow();
+    }
+    this.playerOpen = false;
+    this.playerMinimized = false;
+    this.floatFallbackActive = false;
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showQualityPanel = false;
+    this.showAspectPanel = false;
+    this.hideToken++;
+    this.showControls = true;
+    AppLog.info('Playback', '收起播放器：回到上一级界面（后台继续播放，不触发最小化悬浮条）');
+    this.syncFloats();
+  }
+
+  private reopenPlayer(): void {
+    if (this.playingDesc === null) { return; }
+    this.expandPlayer();
+  }
+
+  private stopAndClosePlayer(): void {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d !== null) {
+      this.reportPlayback(true, false, false, false);
+      AppLog.info('Playback', '停止播放：item=' + d.itemId + ' provider=' + d.provider);
+    }
+    if (this.videoFullscreen) {
+      this.setVideoFullscreen(false);
+    }
+    if (this.desktopMiniNormal) {
+      this.leaveNormalMiniWindow();
+    }
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) {
+      e.stop().catch(() => {
+        // ignore stop failures
+      });
+      e.clearSurface();
+    }
+    this.playerOpen = false;
+    this.playerMinimized = false;
+    this.floatFallbackActive = false;
+    this.lyricFallbackActive = false;
+    this.videoMiniWanted = false;
+    this.videoMiniFloat = false;
+    this.miniSurfaceId = '';
+    this.miniSurfacePxW = 0;
+    this.miniSurfacePxH = 0;
+    this.playingDesc = null;
+    this.playingItem = null;
+    this.transcodeOffsetMs = 0;
+    this.playState = 'idle';
+    this.playStage = FallbackStages.DIRECT;
+    this.playbackError = '';
+    this.tracks = [];
+    this.subtitleText = '';
+    this.showTrackPanel = false;
+    this.showDebug = false;
+    this.showAspectPanel = false;
+    this.showPlaylistPanel = false;
+    this.showCastPanel = false;
+    this.episodeList = [];
+    this.playlistLoading = false;
+    this.playlistToken++;
+    this.castDeviceId = '';
+    this.castDeviceName = '';
+    this.castDevices = [];
+    this.castStatus = '';
+    if (this.miniMode) {
+      this.miniMode = false;
+      this.applyMiniTopmost(false);
+    }
+    this.nowLyrics = [];
+    this.lyricIndex = -1;
+    this.lyricsNote = '';
+    this.lyricsLoading = false;
+    this.speedRate = 1;
+    this.posMs = 0;
+    this.durMs = 0;
+    this.sliderValue = 0;
+    this.showControls = true;
+    this.playQueue = [];
+    this.queueIndex = -1;
+    this.startReported = false;
+    this.serverTried = false;
+    this.localSoftTried = false;
+    this.pendingStart = false;
+    this.showQualityPanel = false;
+    this.attachedSurfaceId = '';
+    this.mainSurfaceId = '';
+    this.videoSurfacePxW = 0;
+    this.videoSurfacePxH = 0;
+    this.hideToken++;
+    this.stopPlaybackKeepAlive();
+    AppLog.info('Playback', '已停止并关闭播放器');
+    this.syncFloats();
+  }
+
+  // ---- background keep-alive: keeps the process alive (and the system float windows owned
+  // and destroyable) while audio / video plays, even if the main window is minimized. ----
+  private startPlaybackKeepAlive(): void {
+    if (this.keepAliveOn || this.keepAliveBusy || this.appDisappearing) { return; }
+    this.keepAliveBusy = true;
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const info: wantAgent.WantAgentInfo = {
+      wants: [{ bundleName: 'com.kgd.kgdplayer', abilityName: 'EntryAbility' }],
+      operationType: wantAgent.OperationType.START_ABILITY,
+      requestCode: 0,
+      wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+    wantAgent.getWantAgent(info).then((agent: WantAgent) => {
+      return backgroundTaskManager.startBackgroundRunning(ctx, backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK, agent);
+    }).then(() => {
+      this.keepAliveOn = true;
+      this.keepAliveBusy = false;
+      AppLog.info('Playback', '已启动后台播放长时任务（音频播放保活）');
+    }).catch((err: BusinessError) => {
+      this.keepAliveBusy = false;
+      AppLog.warn('Playback', '启动后台保活失败（不影响播放）：' + (err.message === undefined ? '' : err.message) +
+        '（' + (err.code === undefined ? 0 : err.code) + '）');
+    });
+  }
+
+  private stopPlaybackKeepAlive(): void {
+    if (!this.keepAliveOn) { return; }
+    this.keepAliveOn = false;
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      backgroundTaskManager.stopBackgroundRunning(ctx).then(() => {
+        AppLog.info('Playback', '已停止后台播放长时任务');
+      }).catch((err: BusinessError) => {
+        AppLog.warn('Playback', '停止后台保活失败：' + (err.message === undefined ? '' : err.message));
+      });
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  // ---- video quality (server-side transcode caps) ----
+  private pickVideoQuality(id: string): void {
+    const next: string = normalizeVideoQuality(id);
+    const item: MediaItem | null = this.playingItem;
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    AppLog.info('Playback', '选择视频画质：' + videoQualityLabel(next) + '（' + videoQualityDetail(next) + '）');
+    this.setVideoQuality = next;
+    this.pushSettings();
+    this.showQualityPanel = false;
+    if (d === null || item === null || d.isAudio) {
+      this.toast('画质已设为 ' + videoQualityLabel(next) + '，将在下次服务端转码时生效');
+      return;
+    }
+    const isLocal: boolean = d.provider === Providers.LOCAL || d.sourceId === 'local' || d.url.length === 0;
+    if (isLocal) {
+      this.toast('本地文件由系统直接解码，画质设置仅作用于在线视频的服务端转码');
+      return;
+    }
+    if (!d.canTranscode) {
+      this.toast('画质已设为 ' + videoQualityLabel(next) + '，当前条目不支持服务端转码');
+      return;
+    }
+    // Restart through the server transcode path so the new resolution / bitrate caps apply
+    // (server-side hardware transcode when the server has hardware encoding enabled). Keep
+    // the current playback position: Emby starts the new transcode there (StartTimeTicks).
+    this.toast('正在按 ' + videoQualityLabel(next) + ' 重新请求服务端转码…');
+    this.startPlayback(item, true, true, Math.round(this.posMs));
+  }
+
+  private playFromDetail(transcode: boolean): void {
+    const item: MediaItem | null = this.detailItem;
+    this.closeDetail();
+    if (item === null) { return; }
+    this.startPlayback(item, transcode, transcode);
+  }
+
+  // ---- video aspect ratio (original / fill / tile / stretch) ----
+  private toggleAspectPanel(): void {
+    this.showAspectPanel = !this.showAspectPanel;
+    if (this.showAspectPanel) {
+      this.showTrackPanel = false;
+      this.showDebug = false;
+      this.showQualityPanel = false;
+      this.showPlaylistPanel = false;
+      this.showCastPanel = false;
+      this.hideToken++;
+      this.showControls = true;
+    } else {
+      this.scheduleHideControls();
+    }
+  }
+
+  private pickVideoAspect(id: string): void {
+    const next: string = normalizeVideoAspect(id);
+    this.setVideoAspect = next;
+    this.pushSettings();
+    this.showAspectPanel = false;
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null) {
+      e.configureAspect(next);
+    }
+    AppLog.info('Playback', '视频画面比例切换为：' + videoAspectLabel(next) + '（' + videoAspectDetail(next) + '）');
+    const info: VideoAspectInfo = videoAspectInfo(next);
+    this.toast('画面比例：' + info.label);
+    this.scheduleHideControls();
+  }
+
+  // XComponent area changed (vp -> px): remember the real surface size so the in-app
+  // renderer can compute the original/fill/tile/stretch geometry and re-attach the surface
+  // when the window is resized.
+  private onVideoSurfaceArea(wVp: number, hVp: number): void {
+    let wPx: number = Math.round(vp2px(wVp));
+    let hPx: number = Math.round(vp2px(hVp));
+    if (wPx <= 0 || hPx <= 0) { return; }
+    if (wPx === this.videoSurfacePxW && hPx === this.videoSurfacePxH) { return; }
+    this.videoSurfacePxW = wPx;
+    this.videoSurfacePxH = hPx;
+    if (this.videoMiniFloat) { return; }
+    const e: PlayerEngine | null = this.engine;
+    if (e !== null && this.attachedSurfaceId.length > 0) {
+      e.attachSurface(this.attachedSurfaceId, wPx, hPx);
+    }
+  }
+
+  // Surface reported directly by XComponentController.onSurfaceCreated().
+  private onSurfaceReady(surfaceId: string): void {
+    if (surfaceId === undefined || surfaceId.length === 0) { return; }
+    this.mainSurfaceId = surfaceId;
+    if (this.videoMiniFloat && this.miniSurfaceId.length > 0) {
+      // The desktop mini window owns the video output; only remember the main surface.
+      return;
+    }
+    if (surfaceId === this.attachedSurfaceId) { return; }
+    const e: PlayerEngine | null = this.engine;
+    if (e === null) { return; }
+    this.attachedSurfaceId = surfaceId;
+    try {
+      // wPx / hPx = the real XComponent pixel size when known; the in-app renderer uses it
+      // to lay out the frame according to the selected aspect mode (original / fill / tile /
+      // stretch). 0 lets the native renderer fall back to the video frame size.
+      e.attachSurface(surfaceId, this.videoSurfacePxW, this.videoSurfacePxH);
+      AppLog.info('Playback', 'XComponent onSurfaceCreated 已取得视频 Surface 并交给播放引擎（' +
+        this.videoSurfacePxW + '×' + this.videoSurfacePxH + ' px）');
+    } catch (err) {
+      AppLog.warn('Playback', '绑定视频 Surface 失败：' + this.errText(err as Object));
+    }
+  }
+
+  // Surface of the desktop video mini window (reported by pages/VideoMini).
+  private onVideoMiniSurface(sid: string, wPx: number, hPx: number): void {
+    if (sid === undefined || sid.length === 0) { return; }
+    if (!this.videoMiniWanted && !this.videoMiniFloat) { return; }
+    const changed: boolean = sid !== this.miniSurfaceId || wPx !== this.miniSurfacePxW || hPx !== this.miniSurfacePxH;
+    this.miniSurfaceId = sid;
+    this.miniSurfacePxW = wPx;
+    this.miniSurfacePxH = hPx;
+    const e: PlayerEngine | null = this.engine;
+    if (e === null || this.engineIsAudio()) { return; }
+    if (!changed && sid === this.attachedSurfaceId) { return; }
+    this.attachedSurfaceId = sid;
+    try {
+      e.attachSurface(sid, wPx, hPx);
+      AppLog.info('Playback', '桌面级视频小窗 Surface 已绑定（' + sid + '，' + wPx + '×' + hPx + ' px）');
+    } catch (err) {
+      AppLog.warn('Playback', '绑定桌面级视频小窗 Surface 失败：' + this.errText(err as Object));
+    }
+  }
+
+  // Geometry report of the desktop video mini window after a drag / resize (global px).
+  private onVideoGeometryReport(cmd: string, x: number, y: number, w: number, h: number): void {
+    if (w <= 0 || h <= 0) { return; }
+    this.windowState.videoX = Math.round(x);
+    this.windowState.videoY = Math.round(y);
+    this.windowState.videoW = Math.round(w);
+    this.windowState.videoH = Math.round(h);
+    this.windowState.hasVideo = true;
+    this.store.saveWindowState(this.windowState);
+    if (cmd === FloatCommands.VIDEO_RESIZE_END) {
+      AppLog.info('Float', '视频小窗尺寸已保存：' + Math.round(w) + '×' + Math.round(h) + ' px，位置 ' +
+        Math.round(x) + ',' + Math.round(y));
+    } else {
+      AppLog.info('Float', '视频小窗位置已保存：' + Math.round(x) + ',' + Math.round(y) + ' px');
+    }
+  }
+
+  private scheduleRebindMainSurface(): void {
+    setTimeout(() => {
+      if (this.appDisappearing || this.videoMiniFloat) { return; }
+      this.rebindMainSurface();
+    }, 220);
+  }
+
+  private rebindMainSurface(): void {
+    const e: PlayerEngine | null = this.engine;
+    if (e === null) { return; }
+    let sid: string = this.mainSurfaceId;
+    try {
+      const cur: string = this.xController.getXComponentSurfaceId();
+      if (cur !== undefined && cur !== null && cur.length > 0) { sid = cur; }
+    } catch (err) {
+      // keep the last known main surface id
+    }
+    if (sid.length === 0) {
+      this.surfaceRetryCount = 0;
+      this.tryAttachSurface();
+      return;
+    }
+    this.mainSurfaceId = sid;
+    this.attachedSurfaceId = sid;
+    try {
+      e.attachSurface(sid, this.videoSurfacePxW, this.videoSurfacePxH);
+      AppLog.info('Playback', '视频画面已重新绑定回主窗口 Surface（' + sid + '，' +
+        this.videoSurfacePxW + '×' + this.videoSurfacePxH + ' px）');
+    } catch (err) {
+      AppLog.warn('Playback', '重新绑定主窗口视频 Surface 失败：' + this.errText(err as Object));
+    }
+  }
+
+  // Called from XComponent onLoad / onAreaChange: polls the surface id for a short while
+  // because the XComponent may report load before its surface is laid out.
+  private onVideoSurfaceLoaded(): void {
+    this.surfaceRetryCount = 0;
+    this.tryAttachSurface();
+  }
+
+  private tryAttachSurface(): void {
+    let id: string = '';
+    try {
+      id = this.xController.getXComponentSurfaceId();
+    } catch (e) {
+      id = '';
+    }
+    if (id.length > 0) {
+      this.onSurfaceReady(id);
+      return;
+    }
+    if (this.surfaceRetryCount < 40) {
+      this.surfaceRetryCount++;
+      setTimeout(() => {
+        this.tryAttachSurface();
+      }, 120);
+    } else {
+      AppLog.warn('Playback', '等待 XComponent Surface ID 超时（视频画面可能尚未创建）');
+    }
+  }
+
+  private toggleMiniPlay(): void {
+    if (this.playState === 'playing') {
+      const e: PlayerEngine | null = this.engine;
+      if (e !== null) { e.pause(); }
+    } else {
+      this.togglePlay();
+    }
+  }
+
+  private switchTranscode(): void {
+    const item: MediaItem | null = this.playingItem;
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (item === null || d === null || !d.canTranscode) { return; }
+    AppLog.info('Playback', '手动切换播放方式：' + (d.transcoded ? '服务端转码 -> 直连' : '直连 -> 服务端转码/硬解'));
+    this.startPlayback(item, !d.transcoded, true, Math.round(this.posMs));
+  }
+
+  // ------------------------------------------------------------------ floating geometry & dragging (in-app fallback)
+
+  private lengthToNumber(v: Length): number {
+    if (typeof v === 'number') {
+      return v as number;
+    }
+    const n: number = parseFloat(`${v}`);
+    return isNaN(n) ? 0 : n;
+  }
+
+  private clampIn(v: number, lo: number, hi: number): number {
+    if (hi < lo) { return lo; }
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+  }
+
+  private onRootResize(width: number, height: number): void {
+    if (width <= 0 || height <= 0) { return; }
+    this.rootW = width;
+    this.rootH = height;
+    if (this.desktopMiniNormal) {
+      // The main window itself is the mini frame: the player fills the whole window.
+      this.miniX = 0;
+      this.miniY = 0;
+    } else if (this.miniMode) {
+      this.miniX = this.clampIn(this.miniX, 0, Math.max(0, width - this.miniW));
+      this.miniY = this.clampIn(this.miniY, 0, Math.max(0, height - this.miniH));
+    }
+    if (this.floatPlaced) {
+      this.floatX = this.clampIn(this.floatX, EDGE_PAD, width - FLOAT_BAR_W - EDGE_PAD);
+      this.floatY = this.clampIn(this.floatY, EDGE_PAD, height - FLOAT_BAR_H - EDGE_PAD);
+    }
+    if (this.lyricPlaced) {
+      this.lyricX = this.clampIn(this.lyricX, EDGE_PAD, width - LYRIC_W - EDGE_PAD);
+      this.lyricY = this.clampIn(this.lyricY, EDGE_PAD, height - LYRIC_H - EDGE_PAD);
+    }
+  }
+
+  private ensureFloatingPositions(): void {
+    if (!this.floatPlaced) {
+      this.floatX = Math.max(EDGE_PAD + 8, this.rootW - FLOAT_BAR_W - 24);
+      this.floatY = Math.max(EDGE_PAD + 8, this.rootH - FLOAT_BAR_H - 24);
+      this.floatPlaced = true;
+    }
+    if (!this.lyricPlaced) {
+      this.lyricX = Math.max(EDGE_PAD + 8, Math.round((this.rootW - LYRIC_W) / 2));
+      this.lyricY = 64;
+      this.lyricPlaced = true;
+    }
+    this.floatX = this.clampIn(this.floatX, EDGE_PAD, this.rootW - FLOAT_BAR_W - EDGE_PAD);
+    this.floatY = this.clampIn(this.floatY, EDGE_PAD, this.rootH - FLOAT_BAR_H - EDGE_PAD);
+    this.lyricX = this.clampIn(this.lyricX, EDGE_PAD, this.rootW - LYRIC_W - EDGE_PAD);
+    this.lyricY = this.clampIn(this.lyricY, EDGE_PAD, this.rootH - LYRIC_H - EDGE_PAD);
+  }
+
+  private beginFloatDrag(): void {
+    this.floatDragX = this.floatX;
+    this.floatDragY = this.floatY;
+  }
+
+  private updateFloatDrag(dx: number, dy: number): void {
+    if (this.floatLocked) { return; }
+    this.floatX = this.clampIn(this.floatDragX + dx, EDGE_PAD, this.rootW - FLOAT_BAR_W - EDGE_PAD);
+    this.floatY = this.clampIn(this.floatDragY + dy, EDGE_PAD, this.rootH - FLOAT_BAR_H - EDGE_PAD);
+  }
+
+  private toggleFloatLock(): void {
+    this.floatLocked = !this.floatLocked;
+    this.windowState.barLocked = this.floatLocked;
+    this.store.saveWindowState(this.windowState);
+    this.pushFloatSnapshots();
+    this.toast(this.floatLocked ? '悬浮小条已锁定位置' : '悬浮小条已解锁，可拖动');
+  }
+
+  private beginLyricDrag(): void {
+    this.lyricDragX = this.lyricX;
+    this.lyricDragY = this.lyricY;
+  }
+
+  private updateLyricDrag(dx: number, dy: number): void {
+    if (this.lyricLocked) { return; }
+    this.lyricX = this.clampIn(this.lyricDragX + dx, EDGE_PAD, this.rootW - LYRIC_W - EDGE_PAD);
+    this.lyricY = this.clampIn(this.lyricDragY + dy, EDGE_PAD, this.rootH - LYRIC_H - EDGE_PAD);
+  }
+
+  private toggleLyricLock(): void {
+    this.lyricLocked = !this.lyricLocked;
+    this.windowState.lyricLocked = this.lyricLocked;
+    this.store.saveWindowState(this.windowState);
+    this.pushFloatSnapshots();
+    this.toast(this.lyricLocked ? '桌面歌词已锁定位置' : '桌面歌词已解锁，可拖动');
+  }
+
+  private disableDesktopLyrics(): void {
+    if (!this.setDesktopLyrics && !this.settings.desktopLyrics) {
+      this.syncFloats();
+      return;
+    }
+    this.setDesktopLyrics = false;
+    this.pushSettings();
+    this.toast('已关闭桌面歌词');
+  }
+
+  private toggleDesktopLyrics(): void {
+    this.setDesktopLyrics = !this.setDesktopLyrics;
+    this.pushSettings();
+    if (this.setDesktopLyrics) {
+      this.ensureFloatingPositions();
+      this.toast('已开启音乐桌面歌词：播放音乐时将在系统桌面置顶显示');
+    } else {
+      this.toast('已关闭音乐桌面歌词');
+    }
+  }
+
+  // ------------------------------------------------------------------ system-level floating windows (TYPE_FLOAT)
+
+  private mainWindow(): window.Window | null {
+    return MainWindowHolder.get();
+  }
+
+  // ---- main window minimize / restore (v1.0.7) --------------------------------------
+  // Minimizing music playback now hides the whole main window so only the system floating
+  // bar (and desktop lyrics) remains on the desktop. Both calls are deferred past the
+  // floating-window touch dispatch / destroy and guarded by a token, because driving the
+  // main window state synchronously inside a TYPE_FLOAT touch callback previously froze the
+  // window service (v1.0.2 incident). If the system bar could not be created (in-app
+  // fallback), the main window is never minimized so the fallback stays visible.
+  private scheduleMinimizeMainWindow(): void {
+    if (this.mainWindowMinimized) { return; }
+    const token: number = ++this.mainMinToken;
+    setTimeout(() => {
+      if (token !== this.mainMinToken || this.appDisappearing) { return; }
+      if (!this.playerMinimized || this.playingDesc === null) { return; }
+      if (this.floatFallbackActive || !this.floating.isBarShown()) { return; }
+      this.doMinimizeMainWindow();
+    }, 120);
+  }
+
+  // Desktop video mini window: once the TYPE_FLOAT mini window is visible, minimize the main
+  // window so the desktop only shows the mini window (top-most).
+  private scheduleMinimizeForVideoMini(): void {
+    if (this.mainWindowMinimized) { return; }
+    const token: number = ++this.mainMinToken;
+    setTimeout(() => {
+      if (token !== this.mainMinToken || this.appDisappearing) { return; }
+      if (!this.videoMiniFloat) { return; }
+      if (!this.floating.isVideoMiniShown()) { return; }
+      this.doMinimizeMainWindow();
+    }, 160);
+  }
+
+  private doMinimizeMainWindow(): void {
+    if (this.mainWindowMinimized) { return; }
+    const mw: window.Window | null = this.mainWindow();
+    if (mw === null) {
+      AppLog.warn('Float', '最小化主窗口跳过：未取得主窗口引用');
+      return;
+    }
+    this.mainWindowMinimized = true;
+    // Remember the normal window geometry: Window.restore() is not supported on this desktop
+    // (showWindow is used instead), so the size / position is restored explicitly when the
+    // main window comes back — e.g. a desktop mini window expanded to fullscreen and then
+    // leaving fullscreen returns to this rect instead of a stale fullscreen frame.
+    if (this.minimizedMainRect === null) {
+      const r: window.Rect | null = this.captureWindowRect(mw);
+      if (r !== null) { this.minimizedMainRect = r; }
+    }
+    AppLog.info('Float', '最小化主窗口：仅保留系统悬浮窗（悬浮小条 / 视频小窗 / 桌面歌词）');
+    try {
+      mw.minimize().then(() => {
+        AppLog.info('Float', '主窗口已最小化，桌面仅显示系统悬浮窗');
+        this.verifyMainWindowMinimized(mw, 0);
+      }).catch((err: BusinessError) => {
+        this.mainWindowMinimized = false;
+        AppLog.warn('Float', '最小化主窗口失败（已保持主窗口显示）：' + this.errText(err as Object));
+      });
+    } catch (e) {
+      this.mainWindowMinimized = false;
+      AppLog.warn('Float', '最小化主窗口异常（已保持主窗口显示）：' + this.errText(e as Object));
+    }
+  }
+
+  // Some desktop builds resolve minimize() without actually minimizing the main window. Verify
+  // the real window status shortly after and retry once.
+  private verifyMainWindowMinimized(mw: window.Window, attempt: number): void {
+    setTimeout(() => {
+      if (this.appDisappearing || !this.mainWindowMinimized) { return; }
+      let st: window.WindowStatusType = window.WindowStatusType.MINIMIZE;
+      try {
+        st = mw.getWindowStatus();
+      } catch (e) {
+        // Status API unavailable on this build: trust the minimize() promise.
+        return;
+      }
+      if (st === window.WindowStatusType.MINIMIZE) { return; }
+      if (attempt < 1) {
+        AppLog.warn('Float', '主窗口尚未最小化（状态 ' + st + '），重试最小化');
+        try {
+          mw.minimize().then(() => {
+            this.verifyMainWindowMinimized(mw, attempt + 1);
+          }).catch((err: BusinessError) => {
+            AppLog.warn('Float', '重试最小化失败：' + this.errText(err as Object));
+          });
+        } catch (e) {
+          AppLog.warn('Float', '重试最小化异常');
+        }
+        return;
+      }
+      AppLog.warn('Float', '主窗口最小化重试后仍未生效（状态 ' + st + '），停止重试');
+    }, 480);
+  }
+
+  private restoreMainWindowIfMinimized(after?: () => void): void {
+    this.mainMinToken++;
+    if (!this.mainWindowMinimized) {
+      if (after !== undefined) { after(); }
+      return;
+    }
+    const mw: window.Window | null = this.mainWindow();
+    this.mainWindowMinimized = false;
+    if (mw === null) {
+      if (after !== undefined) { after(); }
+      return;
+    }
+    const saved: window.Rect | null = this.minimizedMainRect;
+    this.minimizedMainRect = null;
+    const token: number = ++this.windowRectToken;
+    // Defer past the floating-window destroy (hideBar) that just finished before restoring.
+    setTimeout(() => {
+      if (this.appDisappearing) { return; }
+      const shown: () => void = (): void => {
+        if (saved !== null && saved.width > 0 && saved.height > 0) {
+          // after() runs once the pre-minimize rect is back (see applyRestoredMainRect), so
+          // callers such as expandMiniToFullscreen enter fullscreen with the right rect.
+          this.applyRestoredMainRect(mw, saved, token, 0, after);
+        } else if (after !== undefined) {
+          after();
+        }
+      };
+      try {
+        mw.restore().then(() => {
+          AppLog.info('Float', '已恢复主窗口显示');
+          shown();
+        }).catch((err: BusinessError) => {
+          AppLog.warn('Float', 'restore 恢复主窗口失败，改用 showWindow：' + this.errText(err as Object));
+          try {
+            mw.showWindow().then(() => {
+              AppLog.info('Float', '已通过 showWindow 重新显示主窗口');
+              shown();
+            }).catch((err2: BusinessError) => {
+              AppLog.warn('Float', 'showWindow 重新显示主窗口失败：' + this.errText(err2 as Object));
+              shown();
+            });
+          } catch (e2) {
+            AppLog.warn('Float', 'showWindow 重新显示主窗口异常：' + this.errText(e2 as Object));
+            shown();
+          }
+        });
+      } catch (e) {
+        AppLog.warn('Float', '恢复主窗口异常：' + this.errText(e as Object));
+        shown();
+      }
+    }, 140);
+  }
+
+  // Verifies the main window returned to the geometry captured before it was minimized and
+  // explicitly resizes / moves it back when the desktop shows it with a different frame (e.g.
+  // the size of an earlier fullscreen state). Token guarded; gives up if the window is
+  // minimized again or a mini / fullscreen transition took over. done (optional) runs after
+  // the rect was verified / the last retry finished.
+  private applyRestoredMainRect(w: window.Window, saved: window.Rect, token: number, attempt: number,
+    done?: () => void): void {
+    setTimeout(() => {
+      if (token !== this.windowRectToken || this.appDisappearing) { return; }
+      if (this.desktopMiniNormal || this.mainWindowMinimized) { return; }
+      const cur: window.Rect | null = this.captureWindowRect(w);
+      if (this.rectsNear(cur, saved)) {
+        if (attempt === 0) {
+          AppLog.info('Float', '主窗口已恢复为最小化前的尺寸 ' + saved.width + '×' + saved.height +
+            '，位置 ' + saved.left + ',' + saved.top);
+        }
+        if (done !== undefined) { done(); }
+        return;
+      }
+      const st: window.WindowStatusType | null = this.windowStatusOf(w);
+      if (st === window.WindowStatusType.MINIMIZE) { return; }
+      if (attempt === 0) {
+        AppLog.info('Float', '恢复主窗口最小化前尺寸：当前 ' +
+          (cur === null ? '未知' : cur.width + '×' + cur.height + ' @' + cur.left + ',' + cur.top) +
+          '，状态 ' + (st === null ? '未知' : st) + '，目标 ' + saved.width + '×' + saved.height +
+          ' @' + saved.left + ',' + saved.top);
+      }
+      if (st === window.WindowStatusType.MAXIMIZE || st === window.WindowStatusType.FULL_SCREEN) {
+        try {
+          const rp: Promise<void> = w.recover();
+          if (rp !== undefined && rp !== null) {
+            rp.catch((err: BusinessError) => {
+              // ignore: recover is unsupported on some desktops; the explicit resize below retries
+            });
+          }
+        } catch (e) {
+          // ignore
+        }
+      }
+      try {
+        const rp: Promise<void> = w.resize(saved.width, saved.height);
+        if (rp !== undefined && rp !== null) {
+          rp.then(() => {
+            return w.moveWindowTo(saved.left, saved.top);
+          }).then(() => {
+            AppLog.info('Float', '主窗口已恢复为最小化前的尺寸 ' + saved.width + '×' + saved.height +
+              '，位置 ' + saved.left + ',' + saved.top);
+          }).catch((err: BusinessError) => {
+            AppLog.warn('Float', '恢复主窗口最小化前尺寸失败（第 ' + (attempt + 1) + ' 次）：' + this.errText(err as Object));
+          });
+        }
+      } catch (e) {
+        // ignore
+      }
+      if (attempt < 4) {
+        const next: number = attempt + 1;
+        setTimeout(() => {
+          this.applyRestoredMainRect(w, saved, token, next, done);
+        }, 260);
+      } else if (done !== undefined) {
+        done();
+      }
+    }, 0);
+  }
+
+  private initFloatingWindows(ctx: common.UIAbilityContext): void {
+    const hooks: FloatHostHooks = {
+      onCommand: (cmd: string): void => {
+        this.onFloatCommand(cmd);
+      },
+      onDragEnd: (cmd: string, x: number, y: number): void => {
+        this.onFloatDragEnd(cmd, x, y);
+      },
+      onVideoSurface: (sid: string, w: number, h: number): void => {
+        this.onVideoMiniSurface(sid, w, h);
+      },
+      onVideoGeometry: (cmd: string, x: number, y: number, w: number, h: number): void => {
+        this.onVideoGeometryReport(cmd, x, y, w, h);
+      }
+    };
+    this.floating.init(ctx, hooks);
+    this.floatHostReady = true;
+    const mw: window.Window | null = this.mainWindow();
+    if (mw !== null) {
+      const handler: (event: window.WindowEventType) => void = (event: window.WindowEventType): void => {
+        this.onMainWindowEvent(event);
+      };
+      this.mainWinHandler = handler;
+      try {
+        mw.on('windowEvent', handler);
+      } catch (e) {
+        AppLog.warn('Float', '订阅主窗口事件失败');
+      }
+    } else {
+      AppLog.warn('Float', '未取得主窗口引用，悬浮小条展开时无法自动恢复主窗口');
+    }
+  }
+
+  private onMainWindowEvent(event: window.WindowEventType): void {
+    if (this.appDisappearing) { return; }
+    // Only a real (re)show of the main window counts as "展开". WINDOW_ACTIVE fires on every
+    // focus change (including clicks on the float bar) and must not be treated as expand,
+    // otherwise the bar would vanish on the first tap of any button.
+    if (event === window.WindowEventType.WINDOW_SHOWN) {
+      // The main window came back (user tapped the dock / taskbar or restore succeeded).
+      // Cancel any pending minimize and clear the minimized flag before deciding to expand.
+      if (this.mainWindowMinimized) {
+        this.mainWindowMinimized = false;
+        this.mainMinToken++;
+        this.minimizedMainRect = null;
+        this.windowRectToken++;
+        AppLog.info('Float', '主窗口已由系统恢复显示');
+      }
+      if (this.videoMiniFloat && this.videoMiniWanted) {
+        // The user brought the main window back: leave the desktop video mini window and
+        // continue on the main window's video surface.
+        AppLog.info('Float', '主窗口重新显示，退出桌面级视频小窗并回到主画面');
+        this.videoMiniWanted = false;
+        this.videoMiniFloat = false;
+        this.syncFloats();
+        this.scheduleRebindMainSurface();
+      }
+      if (this.playerMinimized && this.playingDesc !== null) {
+        AppLog.info('Float', '主窗口重新显示，自动展开播放器');
+        setTimeout(() => {
+          if (this.playerMinimized && !this.appDisappearing) {
+            this.expandPlayer();
+          }
+        }, 60);
+      }
+    }
+  }
+
+  // The float page emits a command from inside its own touch handler. Handling is deferred
+  // so the touch dispatch has returned before any window is destroyed or any playback is
+  // restarted, and a second command arriving meanwhile is ignored.
+  private onFloatCommand(cmd: string): void {
+    if (this.appDisappearing) { return; }
+    if (this.floatCmdBusy) {
+      AppLog.warn('Float', '忽略并发悬浮窗命令：' + cmd);
+      return;
+    }
+    this.floatCmdBusy = true;
+    AppLog.info('Float', '收到悬浮窗命令：' + cmd);
+    setTimeout(() => {
+      try {
+        this.handleFloatCommand(cmd);
+      } catch (e) {
+        AppLog.error('Float', '处理悬浮窗命令异常：' + cmd + ' ' + this.errText(e as Object));
+      }
+      this.floatCmdBusy = false;
+    }, 40);
+  }
+
+  private handleFloatCommand(cmd: string): void {
+    if (this.appDisappearing) { return; }
+    if (cmd === FloatCommands.TOGGLE_PLAY) {
+      this.toggleMiniPlay();
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.PREVIOUS) {
+      this.previousTrack();
+    } else if (cmd === FloatCommands.NEXT) {
+      this.advanceTrack(true);
+    } else if (cmd === FloatCommands.SEEK_BACK) {
+      this.seekRelative(-10000);
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.SEEK_FORWARD) {
+      this.seekRelative(10000);
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.TOGGLE_LOCK) {
+      this.toggleFloatLock();
+    } else if (cmd === FloatCommands.EXPAND) {
+      this.expandPlayer();
+    } else if (cmd === FloatCommands.CLOSE) {
+      this.stopAndClosePlayer();
+    } else if (cmd === FloatCommands.TOGGLE_LYRIC_LOCK) {
+      this.toggleLyricLock();
+    } else if (cmd === FloatCommands.DISABLE_LYRICS) {
+      this.disableDesktopLyrics();
+    } else if (cmd === FloatCommands.VIDEO_TOGGLE_PLAY) {
+      this.toggleMiniPlay();
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.VIDEO_PREV) {
+      this.playPrevEpisode();
+    } else if (cmd === FloatCommands.VIDEO_NEXT) {
+      this.playNextEpisode();
+    } else if (cmd === FloatCommands.VIDEO_SEEK_BACK) {
+      this.seekRelative(-10000);
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.VIDEO_SEEK_FORWARD) {
+      this.seekRelative(10000);
+      this.pushFloatSnapshots();
+    } else if (cmd === FloatCommands.VIDEO_TOPMOST) {
+      this.toggleMiniTopmost();
+    } else if (cmd === FloatCommands.VIDEO_EXPAND) {
+      this.expandMiniToFullscreen();
+    } else if (cmd === FloatCommands.VIDEO_CLOSE) {
+      this.closeVideoMiniToPlayer();
+    } else {
+      AppLog.warn('Float', '未知悬浮窗命令：' + cmd);
+    }
+  }
+
+  // Called after a floating page finished a manual drag: clamps the reported global-px
+  // position to the screen, stores it in the persisted window state and saves immediately.
+  private onFloatDragEnd(cmd: string, x: number, y: number): void {
+    if (cmd === FloatCommands.BAR_DRAG_END) {
+      const size: WindowPoint = this.floating.getBarWindowSizePx();
+      const pos: WindowPoint = clampWindowPosition(x, y, size.x, size.y,
+        this.floating.getScreenWidth(), this.floating.getScreenHeight());
+      this.windowState.barX = pos.x;
+      this.windowState.barY = pos.y;
+      this.windowState.hasBar = true;
+      this.store.saveWindowState(this.windowState);
+      AppLog.info('Float', '悬浮小条拖动结束，位置已保存：' + pos.x + ',' + pos.y + ' px');
+    } else if (cmd === FloatCommands.LYRIC_DRAG_END) {
+      const size: WindowPoint = this.floating.getLyricWindowSizePx();
+      const pos: WindowPoint = clampWindowPosition(x, y, size.x, size.y,
+        this.floating.getScreenWidth(), this.floating.getScreenHeight());
+      this.windowState.lyricX = pos.x;
+      this.windowState.lyricY = pos.y;
+      this.windowState.hasLyric = true;
+      this.store.saveWindowState(this.windowState);
+      AppLog.info('Float', '桌面歌词拖动结束，位置已保存：' + pos.x + ',' + pos.y + ' px');
+    }
+  }
+
+  private wantLyricsVisible(): boolean {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    return wantDesktopLyrics(this.settings.desktopLyrics, d !== null && d.isAudio, this.playState);
+  }
+
+  private artHeadersJson(): string {
+    const item: MediaItem | null = this.playingItem;
+    if (item === null) { return ''; }
+    try {
+      const h: Record<string, string> = SourceRegistry.get(this.artSourceFor(item));
+      return JSON.stringify(h);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  private buildBarSnapshot(): FloatBarSnapshot {
+    return {
+      mode: barModeFor(this.engineIsAudio()),
+      title: this.miniTitle(),
+      subtitle: this.miniSubtitle(),
+      artUrl: this.miniArtUrl(),
+      artHeaders: this.artHeadersJson(),
+      queueText: this.queuePositionText(),
+      glyph: this.playPauseGlyph(),
+      locked: this.floatLocked,
+      progress: Math.round(this.playProgressPercent() * 10) / 10,
+      stateText: this.playState === 'playing' ? '正在播放' : this.playPauseLabel(),
+      opacity: this.settings.floatOpacity
+    };
+  }
+
+  private buildLyricSnapshot(): DesktopLyricSnapshot {
+    return {
+      text: this.desktopLyricText(),
+      nextText: this.desktopLyricSubText(),
+      sourceText: this.desktopSourceName(),
+      locked: this.lyricLocked,
+      hintText: this.lyricLocked ? '位置已锁定' : '按住卡片拖动 · 可锁定位置',
+      opacity: this.settings.floatOpacity
+    };
+  }
+
+  private buildVideoMiniSnapshot(): VideoMiniSnapshot {
+    return {
+      title: this.playerTitleText(),
+      subtitle: this.playerSubtitleText(),
+      glyph: this.playPauseGlyph(),
+      progress: Math.round(this.playProgressPercent() * 10) / 10,
+      stateText: this.playState === 'playing' ? '正在播放' : this.playPauseLabel(),
+      topmost: this.miniTopmost,
+      canPrev: this.hasPrevEpisode(),
+      canNext: this.hasNextEpisode()
+    };
+  }
+
+  private pushFloatSnapshots(): void {
+    if (!this.floatHostReady) { return; }
+    if (this.playerMinimized && this.playingDesc !== null) {
+      this.floating.pushBar(this.buildBarSnapshot());
+    }
+    if (this.videoMiniWanted && this.playingDesc !== null && !this.engineIsAudio()) {
+      this.floating.pushVideoMini(this.buildVideoMiniSnapshot());
+    }
+    if (this.wantLyricsVisible()) {
+      this.floating.pushLyrics(this.buildLyricSnapshot());
+    }
+  }
+
+  // Coalesces visibility reconciliation requests: only one applyFloatVisibility() runs at a
+  // time; calls received meanwhile trigger exactly one more pass afterwards.
+  private syncFloats(): void {
+    if (!this.floatHostReady) { return; }
+    this.pushFloatSnapshots();
+    if (this.syncRunning) {
+      this.syncAgain = true;
+      return;
+    }
+    this.runFloatSync();
+  }
+
+  private async runFloatSync(): Promise<void> {
+    this.syncRunning = true;
+    try {
+      do {
+        this.syncAgain = false;
+        await this.applyFloatVisibility();
+      } while (this.syncAgain && !this.appDisappearing);
+    } catch (e) {
+      AppLog.warn('Float', '同步悬浮窗可见性异常：' + this.errText(e as Object));
+    }
+    this.syncRunning = false;
+  }
+
+  private async applyFloatVisibility(): Promise<void> {
+    if (!this.floatHostReady || this.appDisappearing) { return; }
+    // ---- desktop-level video mini window (TYPE_FLOAT, independent from the app window) ----
+    const wantVideo: boolean = this.videoMiniWanted && this.playingDesc !== null && !this.engineIsAudio() &&
+      this.playerOpen && !this.playerMinimized;
+    if (wantVideo) {
+      const okVideo: boolean = await this.floating.showVideoMini(this.buildVideoMiniSnapshot(), this.windowState);
+      if (this.appDisappearing) { return; }
+      if (okVideo) {
+        if (!this.videoMiniFloat) {
+          this.videoMiniFloat = true;
+          this.miniMode = false;
+          AppLog.info('Float', '桌面级视频小窗已显示，主窗口即将自动最小化');
+          this.scheduleMinimizeForVideoMini();
+        }
+      } else if (this.videoMiniWanted) {
+        this.videoMiniWanted = false;
+        this.videoMiniFloat = false;
+        const reason: string = this.floating.videoFailureReason();
+        if (this.videoMiniNotified !== reason) {
+          this.videoMiniNotified = reason;
+          AppLog.warn('Float', '桌面级视频小窗不可用，已降级为应用内小窗：' + reason);
+          this.toast('桌面级小窗不可用（' + reason + '），已改用应用内小窗');
+        }
+        this.enterInAppMiniWindow();
+      }
+    } else {
+      const hadVideo: boolean = this.floating.isVideoMiniShown() || this.videoMiniFloat;
+      this.videoMiniFloat = false;
+      await this.floating.hideVideoMini(this.windowState);
+      if (this.appDisappearing) { return; }
+      if (hadVideo) {
+        this.persistWindowState();
+        this.restoreMainWindowIfMinimized();
+      }
+    }
+    if (this.appDisappearing) { return; }
+    // ---- minimized floating bar: system window first, in-app overlay as fallback ----
+    const wantBar: boolean = this.playerMinimized && this.playingDesc !== null;
+    if (wantBar) {
+      const ok: boolean = await this.floating.showBar(this.buildBarSnapshot(), this.windowState);
+      if (this.appDisappearing) { return; }
+      if (ok) {
+        this.floatFallbackActive = false;
+        this.floatFallbackNotified = '';
+        // System floating bar is visible: minimize the main window so the desktop only
+        // shows the bar (and desktop lyrics). Skipped when using the in-app fallback.
+        this.scheduleMinimizeMainWindow();
+      } else if (this.playerMinimized) {
+        this.floatFallbackActive = true;
+        const reason: string = this.floating.barFailureReason();
+        if (this.floatFallbackNotified !== reason) {
+          this.floatFallbackNotified = reason;
+          AppLog.warn('Float', '系统悬浮小条不可用，已降级为应用内悬浮小条：' + reason);
+          this.toast('系统悬浮小条不可用（' + reason + '），已降级为应用内悬浮小条');
+        }
+      }
+    } else {
+      const wasFallback: boolean = this.floatFallbackActive;
+      const hadSystemBar: boolean = this.floating.isBarShown();
+      this.floatFallbackActive = false;
+      this.floatFallbackNotified = '';
+      await this.floating.hideBar(this.windowState);
+      if (hadSystemBar || wasFallback) { this.persistWindowState(); }
+      // Bar hidden (expand / stop / close / external restore): bring the main window back.
+      // Skipped while the desktop video mini window is active: otherwise this cancels the
+      // pending video-mini minimize (token bump) or restores the main window right after the
+      // video mini window minimized it, leaving both windows on the desktop.
+      if (!this.videoMiniFloat && !this.videoMiniWanted) {
+        this.restoreMainWindowIfMinimized();
+      }
+    }
+    if (this.appDisappearing) { return; }
+    // ---- desktop lyrics: system window first, in-app overlay as fallback ----
+    const wantLyric: boolean = this.wantLyricsVisible();
+    if (wantLyric) {
+      const ok: boolean = await this.floating.showLyrics(this.buildLyricSnapshot(), this.windowState);
+      if (this.appDisappearing) { return; }
+      if (ok) {
+        this.lyricFallbackActive = false;
+        this.lyricFallbackNotified = '';
+      } else if (this.wantLyricsVisible()) {
+        this.lyricFallbackActive = true;
+        const reason: string = this.floating.lyricFailureReason();
+        if (this.lyricFallbackNotified !== reason) {
+          this.lyricFallbackNotified = reason;
+          AppLog.warn('Float', '系统桌面歌词窗口不可用，已降级为应用内歌词浮层：' + reason);
+          this.toast('系统桌面歌词不可用（' + reason + '），已降级为应用内歌词浮层');
+        }
+      }
+    } else {
+      const hadSystemLyric: boolean = this.floating.isLyricShown();
+      this.lyricFallbackActive = false;
+      this.lyricFallbackNotified = '';
+      await this.floating.hideLyrics(this.windowState);
+      if (hadSystemLyric) { this.persistWindowState(); }
+    }
+  }
+
+  private persistWindowState(): void {
+    this.floating.captureInto(this.windowState);
+    this.windowState.barLocked = this.floatLocked;
+    this.windowState.lyricLocked = this.lyricLocked;
+    this.store.saveWindowState(this.windowState);
+  }
+
+  private playProgressPercent(): number {
+    if (!(this.durMs > 0)) { return 0; }
+    const p: number = (this.posMs / this.durMs) * 100;
+    if (!(p > 0)) { return 0; }
+    return p > 100 ? 100 : p;
+  }
+
+  private queuePositionText(): string {
+    if (!this.engineIsAudio() || this.playQueue.length === 0 || this.queueIndex < 0) { return ''; }
+    return (this.queueIndex + 1) + ' / ' + this.playQueue.length;
+  }
+
+  private desktopSourceName(): string {
+    const d: PlaybackDescriptor | null = this.playingDesc;
+    if (d === null) { return ''; }
+    const src: string = this.sourceNameOf(d.sourceId);
+    const mode: string = playModeLabel(this.playMode);
+    return src + ' · ' + mode + ' · ' + (this.playState === 'playing' ? '正在播放' : this.playPauseLabel());
+  }
+
+  // ------------------------------------------------------------------ desktop lyrics overlay
+
+  private showDesktopLyrics(): boolean {
+    // The in-app overlay is only rendered when the system desktop lyric window is unavailable.
+    return this.lyricFallbackActive && this.wantLyricsVisible();
+  }
+
+  private desktopLyricText(): string {
+    if (this.lyricsLoading) { return '正在获取歌词…'; }
+    const n: number = this.nowLyrics.length;
+    if (n === 0) {
+      return this.lyricsNote.length > 0 ? this.lyricsNote : '♪ 暂无歌词';
+    }
+    if (this.lyricIndex >= 0 && this.lyricIndex < n) {
+      const t: string = this.nowLyrics[this.lyricIndex].text;
+      return t.length > 0 ? t : '♪';
+    }
+    if (!hasSyncedLyrics(this.nowLyrics)) {
+      const first: string = this.nowLyrics[0].text;
+      return first.length > 0 ? first : '♪';
+    }
+    return '♪';
+  }
+
+  private desktopLyricNext(): string {
+    const n: number = this.nowLyrics.length;
+    if (n === 0 || !hasSyncedLyrics(this.nowLyrics)) { return ''; }
+    // Before the first synced line, preview the opening lyric as the next line.
+    const next: number = this.lyricIndex < 0 ? 0 : this.lyricIndex + 1;
+    return next < n ? this.nowLyrics[next].text : '';
+  }
